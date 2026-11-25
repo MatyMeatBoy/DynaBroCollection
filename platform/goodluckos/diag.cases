@@ -1,0 +1,86 @@
+# Plan of "Dyna diagnostico total". diag.sh reads this file; add binaries and
+# toggles here without editing the script. Fields are separated by spaces.
+#
+#   set NAME NUMBER            budget_s cooldown_s cool_temp_mc cool_max_s
+#                              min_timeout_s timeout_fps stall_s min_free_kb
+#                              min_battery log_limit_kb est_ms leg_overhead_s
+#   variant NAME FILE [FILE..] first existing file wins, {g} is the game (1/2)
+#   tape ID GAME SCRIPT FRAMES HASH_EVERY   SCRIPT in debug/diag, - for none
+#   section TAPE NAME FIRST LAST            frame ranges the analyzer reports
+#   opt NAME GAMES ON OFF      GAMES is 1, 2 or 12. ON and OFF are comma lists
+#                              of KEY=VALUE (or - for "set nothing"). ON is
+#                              what the candidate ships with.
+#   ab GROUP TAPE ORDER SPEC.. ORDER: once mirror reverse abab. The first
+#                              spec of a group is its reference.
+#   loo GROUP TAPE VARIANT fwd|rev [TOKEN..]   all opts on, then each one off
+#   solo GROUP TAPE VARIANT fwd|rev [TOKEN..]  all opts off, then each one on
+#
+# SPEC = VARIANT[|FALLBACK][,TOKEN...] without spaces. Tokens:
+#   KEY=VALUE          environment variable of the leg
+#   @opts=on|off       apply every opt line of the game
+#   @without=NAME  @only=NAME
+#   @vsync=1           default 0        @pace=uncapped   default paced
+#   @gov=performance   cpufreq governor, skipped when not writable
+#   @cpus=1            taskset mask     @audio=dummy     SDL audio driver
+#   @freq=44100        audio rate       @replay=0        replay recording off
+#   @trace=off|light   instrumentation  @profile=sd      profile on the card
+#   @english=0         Japanese text    @raster=6070     raster trace frame
+#   @ini.SECTION.KEY=V settings.ini entry
+#
+# Plan lines run in file order: the most valuable come first. A leg that does
+# not fit in the remaining budget is recorded as skipped and the run goes on.
+
+set budget_s 3540
+
+variant base DynaBrothers{g}Base DynaBrothers{g}AOT
+variant cand DynaBrothers{g}Candidate DynaBrothers{g}Qualification
+variant pgo  DynaBrothers{g}PGO
+
+# DB1: cold boot, title, menus and the Normal 1 battle from frame 5220.
+tape b1 1 db1-normal1.input 6120 600
+# DB1: boot, title and menus only.
+tape m1 1 db1-normal1.input 3600 600
+# DB2: boot, title, password menus and the real player battle of Normal 2.
+tape b2 2 db2-normal2.input 9600 600
+
+section b1 boot 180 2159
+section b1 menu 2160 5219
+section b1 battle 5220 6119
+section m1 boot 180 2159
+section m1 menu 2160 3599
+section b2 boot 180 1979
+section b2 menu 1980 7199
+section b2 load 7200 8819
+section b2 battle 8820 9599
+
+# ---- toggles. Newest and most important first. Integrator: append here. ----
+opt poll_tails  1 DYNA_DB1_POLL_TAILS=1       DYNA_DB1_POLL_TAILS=0
+opt ram_batches 1 DYNA_DB1_RAM_POLL_BATCHES=1 DYNA_DB1_RAM_POLL_BATCHES=0
+opt vdp_batches 1 DYNA_DB1_VDP_POLL_BATCHES=1 DYNA_DB1_VDP_POLL_BATCHES=0
+
+# 1. Binaries on the DB1 battle route, forward pass.
+ab bins1 b1 once base cand,@opts=on pgo,@opts=on
+# 2. Every toggle off on the candidate.
+ab bins1 b1 once cand|base,@opts=off
+# 3. Mirrored pass: A B C C B A cancels linear thermal drift.
+ab bins1 b1 reverse base cand,@opts=on pgo,@opts=on
+# 4. One toggle off at a time.
+loo toggles b1 cand|base fwd
+# 5. DB2 battle.
+ab bins2 b2 once base cand,@opts=on pgo,@opts=on
+# 6. Display path on the shorter DB1 route: VSync.
+ab display m1 once cand|base,@opts=on cand|base,@opts=on,@vsync=1 cand|base,@opts=on
+# 7. Headroom without the pacer.
+ab uncapped b1 once base,@pace=uncapped cand|base,@opts=on,@pace=uncapped
+# 8. CPU governor and cores.
+ab governor m1 once cand|base,@opts=on,@gov=performance cand|base,@opts=on,@gov=schedutil
+ab cores m1 once cand|base,@opts=on cand|base,@opts=on,@cpus=1 cand|base,@opts=on,@cpus=3
+# 9. Established engine switches.
+ab engine m1 once base base,DYNA_AOT_LOOKUP=binary base,DYNA_AOT_CODE_SPAN=0 base,GENESIS_ENGINE_WORKERS=off base
+# 10. Audio, storage and instrumentation cost.
+ab host m1 once base base,@audio=dummy base,@freq=44100 base,@replay=0 base,@profile=sd base,@trace=off base
+# 11. Second pass of the toggles and of DB2.
+loo toggles b1 cand|base rev
+ab bins2 b2 reverse base cand,@opts=on pgo,@opts=on
+# 12. Per-phase raster split of one battle frame.
+ab raster b1 once base,@raster=6070 cand|base,@opts=on,@raster=6070

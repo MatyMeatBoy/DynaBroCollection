@@ -10,6 +10,24 @@ import zipfile
 
 from package_r36s import PROGRAMS, ROOT, put
 
+DIAG_TAPES = (
+    ("games/db1/scenes/r36s-normal1-battle.input", "db1-normal1.input"),
+    ("games/db2special/scenes/player-normal2.input", "db2-normal2.input"),
+)
+# Fixed names of the drop-in executables compared by diag.cases.
+DIAG_NAME = r"DynaBrothers[12](?!AOT$)[A-Za-z0-9_-]+"
+
+
+def diag_tapes(folder):
+    """Input tapes of the matrix, without screenshot writes inside the measured run."""
+    for source, name in DIAG_TAPES:
+        lines = (ROOT / source).read_text(encoding="utf-8").splitlines()
+        tape = folder / name
+        tape.write_text("".join(line + "\n" for line in lines
+                                if not line.lstrip().upper().startswith("SCREENSHOT")),
+                        encoding="utf-8", newline="\n")
+        yield tape, name
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -26,6 +44,13 @@ def main():
                         help="Separate experimental DB1 executable used only by the device diagnostic")
     parser.add_argument("--compare-original", action="store_true",
                         help="Compare native Japanese, reference English and candidate English")
+    parser.add_argument("--device-diag-total", action="store_true",
+                        help="Add the unattended matrix entry (diag.sh, diag.cases, input tapes)")
+    parser.add_argument("--diag-binary", action="append", default=[], metavar="NAME=PATH",
+                        help="Extra executable, e.g. DynaBrothers1Candidate=PATH or DynaBrothers2PGO=PATH")
+    parser.add_argument("--diag-screen", type=Path,
+                        help="ARM DynaDiagScreen status program (platform/goodluckos/build-diag-screen.sh)")
+    parser.add_argument("--diag-cases", type=Path, help="Replacement for the default diag.cases")
     args = parser.parse_args()
     if args.qualification_reference and not args.device_qualification:
         parser.error("--qualification-reference needs --device-qualification")
@@ -33,6 +58,8 @@ def main():
         parser.error("--qualification-candidate needs --qualification-reference")
     if args.compare_original and not args.qualification_candidate:
         parser.error("--compare-original needs --qualification-candidate")
+    if (args.diag_binary or args.diag_screen or args.diag_cases) and not args.device_diag_total:
+        parser.error("--diag-binary, --diag-screen and --diag-cases need --device-diag-total")
     platform = ROOT / "platform/goodluckos"
     port = "ports/dynabrocollection"
     executables = [(args.stage / name, name) for name in PROGRAMS]
@@ -40,6 +67,16 @@ def main():
         executables.append((args.qualification_reference, "DynaBrothers1Reference"))
     if args.qualification_candidate:
         executables.append((args.qualification_candidate, "DynaBrothers1Qualification"))
+    for item in args.diag_binary:
+        name, separator, source = item.partition("=")
+        if not separator or not source or not re.fullmatch(DIAG_NAME, name):
+            parser.error(f"--diag-binary expects DynaBrothers<1|2><Variant>=PATH, got {item}")
+        executables.append((Path(source), name))
+    if args.diag_screen:
+        executables.append((args.diag_screen, "DynaDiagScreen"))
+    names = [name for _, name in executables]
+    if len(names) != len(set(names)):
+        parser.error("Each executable name can be packaged once")
     for binary, destination in executables:
         elf = subprocess.check_output(
             [args.readelf, "-h", "-l", "-A", str(binary)], text=True
@@ -60,6 +97,9 @@ def main():
         entries.append((platform / "qualify.sh", "qualify.sh", True))
     if args.device_diagnostics or args.device_qualification:
         entries.append((ROOT / "games/db1/scenes/r36s-normal1-battle.input", "debug/normal1.input", False))
+    if args.device_diag_total:
+        entries.append((platform / "diag.sh", "diag.sh", True))
+        entries.append((args.diag_cases or platform / "diag.cases", "diag.cases", False))
     for directory in ("assets", "licenses"):
         path = args.stage / directory
         if not path.is_dir():
@@ -78,12 +118,18 @@ def main():
             binary = Path(temp) / name
             subprocess.run([args.strip, "--strip-unneeded", "-o", str(binary), str(source)], check=True)
             entries.append((binary, name, True))
+        if args.device_diag_total:
+            for source, name in diag_tapes(Path(temp)):
+                entries.append((source, f"debug/diag/{name}", False))
         with zipfile.ZipFile(args.output, "x", zipfile.ZIP_DEFLATED) as archive:
             put(archive, platform / "dynabrocollection.puppy",
                 ".local/share/applications/dynabrocollection.puppy", text_file=True)
             if args.device_diagnostics:
                 for name in ("dynabrocollection-profile.puppy", "dynabrocollection-raster.puppy"):
                     put(archive, platform / name, f".local/share/applications/{name}", text_file=True)
+            if args.device_diag_total:
+                name = "dynabrocollection-diag.puppy"
+                put(archive, platform / name, f".local/share/applications/{name}", text_file=True)
             if args.device_qualification:
                 name = "dynabrocollection-qualify.puppy"
                 menu = platform / name
@@ -97,7 +143,7 @@ def main():
             archive.writestr(f"{port}/roms/", "")
             for path, name, executable in entries:
                 put(archive, path, f"{port}/{name}", executable=executable,
-                    text_file=path.suffix in {".sh", ".md", ".input"})
+                    text_file=path.suffix in {".sh", ".md", ".input", ".cases"})
     digest = hashlib.sha256(args.output.read_bytes()).hexdigest()
     args.output.with_suffix(args.output.suffix + ".sha256").write_text(
         f"{digest}  {args.output.name}\n", encoding="ascii"

@@ -1,0 +1,6 @@
+[ENTRY]
+CATEGORY=Ports
+NAME=Dyna diagnostico total
+DESCRIPTION=Automatico, ~60 min, sin tocar botones, con cargador
+COMMAND=/bin/sh /home/player/ports/dynabrocollection/diag.sh
+TERMINAL=0

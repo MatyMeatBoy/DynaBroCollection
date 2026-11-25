@@ -17,6 +17,10 @@ if [ "$game" = 1 ]; then
         program="$here/DynaBrothers1Qualification"
     fi
 fi
+# The unattended diagnostic names the binary of each leg explicitly.
+if [ -n "${DYNA_GOODLUCKOS_BINARY:-}" ]; then
+    program="$here/$DYNA_GOODLUCKOS_BINARY"
+fi
 export GENESIS_USER_DIR="${DYNA_R36S_PROFILE_DIR:-$here/user}"
 mkdir -p "$GENESIS_USER_DIR"
 if [ "${DYNA_R36S_CONSOLE:-}" != 1 ]; then

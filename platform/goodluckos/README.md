@@ -33,6 +33,18 @@ On hardware, use the port's shell from a local terminal with DRM access. For exa
 
 The JD9366 driver declares a 30 MHz pixel clock and 1040×518 total timing, which implies about 55.7 Hz for that mode. Check the active mode and compare the default synchronized run to `DYNA_GOODLUCKOS_VSYNC=0 GENESIS_HOST_TIMING_DUMP=1 sh launch.sh 1 --measure-runtime 7200`. Compare average game ticks, worst frame and visible tearing before changing the default. Disabling swap synchronization leaves the existing Mega Drive pacer active. An `--runtime-uncapped` run measures throughput without that pacer.
 
+## Unattended diagnostic matrix
+
+`--device-diag-total` adds **Ports > Dyna diagnostico total**. One launch runs the plan in `ports/dynabrocollection/diag.cases` without button presses, on charger, for at most `budget_s` seconds (3540 by default) and returns to Puppy. START+SELECT stops it. Results land in `ports/dynabrocollection/debug/device/total-NNN/` and are synced after every leg: `SUMMARY.txt` (also copied to `debug/device/DIAG-SUMMARY.txt`), `results.tsv`, `plan.tsv`, `meta.txt` and one folder per leg.
+
+Drop-in binaries live beside the game: `DynaBrothers{1,2}Base` (the shipped `AOT` binary when absent), `DynaBrothers{1,2}Candidate` and `DynaBrothers{1,2}PGO`. Absent ones are recorded as `skipped_absent`. Toggles are `opt` lines of `diag.cases`; the file header documents the format.
+
+```sh
+python tools/package_goodluckos.py STAGE OUT.zip --device-diag-total     --diag-binary DynaBrothers1Candidate=PATH --diag-binary DynaBrothers2Candidate=PATH     --diag-binary DynaBrothers1PGO=PATH --diag-binary DynaBrothers2PGO=PATH     --diag-screen DynaDiagScreen
+```
+
+`platform/goodluckos/build-diag-screen.sh` builds the optional status screen. The stock firmware runs ports as the `player` user, so legs that change the cpufreq governor are recorded as skipped unless the system lets that user write it. The firmware has no `taskset`, so core-mask legs are skipped there too.
+
 ## Build and package
 
 Define `DYNA_GOODLUCKOS_SYSROOT` as the ARM hard-float Ubuntu 20.04 GCC 10 sysroot. Use the `armv7-focal.cmake` toolchain, `DYNA_R36S=ON`, `DYNA_LAUNCHER_UI=OFF`, and set `SDL2_DIR` to this directory. Set `DYNA_GOODLUCKOS_SDL2_LIBRARY` to the SDL2 shared library extracted from the chosen firmware image, and `DYNA_GOODLUCKOS_SDL2_INCLUDE` to the include directory containing `SDL2/SDL.h`. Build the `DynaBroCollection` target and stage the CMake install. Run `python tools/package_goodluckos.py STAGE OUTPUT.zip` on the staged install.
