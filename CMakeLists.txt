@@ -584,3 +584,6 @@ add_test(NAME display_profile_contract COMMAND DynaDisplayProfileTest "${CMAKE_B
 if(DYNA_LAUNCHER_UI OR DYNA_R36S)
     include(platform/desktop/install.cmake)
 endif()
+
+# After every target: adds instrumentation or profile flags when DYNA_PGO is set.
+include(cmake/DynaPgo.cmake)
