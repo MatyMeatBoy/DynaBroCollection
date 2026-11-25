@@ -24,11 +24,15 @@ def main():
                         help="Previous DB1 ARM hard-float executable for a matched device run")
     parser.add_argument("--qualification-candidate", type=Path,
                         help="Separate experimental DB1 executable used only by the device diagnostic")
+    parser.add_argument("--compare-original", action="store_true",
+                        help="Compare native Japanese, reference English and candidate English")
     args = parser.parse_args()
     if args.qualification_reference and not args.device_qualification:
         parser.error("--qualification-reference needs --device-qualification")
     if args.qualification_candidate and not args.qualification_reference:
         parser.error("--qualification-candidate needs --qualification-reference")
+    if args.compare_original and not args.qualification_candidate:
+        parser.error("--compare-original needs --qualification-candidate")
     platform = ROOT / "platform/goodluckos"
     port = "ports/dynabrocollection"
     executables = [(args.stage / name, name) for name in PROGRAMS]
@@ -82,7 +86,14 @@ def main():
                     put(archive, platform / name, f".local/share/applications/{name}", text_file=True)
             if args.device_qualification:
                 name = "dynabrocollection-qualify.puppy"
-                put(archive, platform / name, f".local/share/applications/{name}", text_file=True)
+                menu = platform / name
+                if args.compare_original:
+                    menu_text = menu.read_text(encoding="utf-8").replace(
+                        "/qualify.sh\n", "/qualify.sh --compare-original\n"
+                    )
+                    menu = Path(temp) / name
+                    menu.write_text(menu_text, encoding="utf-8")
+                put(archive, menu, f".local/share/applications/{name}", text_file=True)
             archive.writestr(f"{port}/roms/", "")
             for path, name, executable in entries:
                 put(archive, path, f"{port}/{name}", executable=executable,

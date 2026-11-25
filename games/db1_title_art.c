@@ -1,5 +1,6 @@
 #include "db1_title_art.h"
 #include "video/genesis_dac.h"
+#include "video/genesis_tile_row.h"
 #include <SDL2/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,6 +129,34 @@ uint32_t db1_title_art_background_pixel(const GVDP *v,int x,int line){
  }
  return db1_scenes_background(v,x,shifted);
 }
+
+/* The original logo overlays native columns 48..271. The title signature
+ * fixes a 64x32 Plane B, so one scroll lookup per 16 columns and one tile
+ * row decode per run give the same live background as the scalar sampler. */
+static void original_background_row(const GVDP *v,int line,uint32_t out[224]){
+ unsigned base=(v->reg[4]&7)<<13;
+ unsigned backdrop=v->reg[7]&63;
+ for(int start=0;start<224;start+=16){
+  int sx,sy;
+  db1_scenes_plane_b_coordinates(v,48+start,line,&sx,&sy);
+  unsigned py=(unsigned)sy&255;
+  unsigned name_row=base+128*(py/8);
+  for(int offset=start;offset<start+16;){
+   unsigned px=(unsigned)sx&511;
+   unsigned attr=word(v,name_row+2*(px/8));
+   int shade=(v->reg[12]&8)&&!(attr&0x8000)?GENESIS_DAC_SHADOW:GENESIS_DAC_NORMAL;
+   GenesisTileRow tile;
+   gtile_row_begin(&tile,v->vram,(uint16_t)attr,(int)px,(int)py);
+   int end=offset+tile.remaining;
+   if(end>start+16)end=start+16;
+   for(;offset<end;offset++,sx++){
+    unsigned index=gtile_row_pixel(&tile);
+    out[offset]=genesis_dac_cram_to_argb(v->cram[index?index:backdrop],shade);
+   }
+  }
+ }
+}
+
 void db1_title_art_row(const GVDP *v,int line,uint32_t *out,int width,int left,int english){
  if(!out||width<=0||width>768||!db1_title_art_identified(v))return;
  unsigned char sprites[768]={0};sprite_mask(v,line,width,left,sprites);
@@ -137,6 +166,9 @@ void db1_title_art_row(const GVDP *v,int line,uint32_t *out,int width,int left,i
  int scroll_row=mode==0?0:mode==2?raster&~7:raster;
  unsigned scroll=word(v,((v->reg[13]&63)<<10)+scroll_row*4)&1023;
  int column_scroll=v->reg[11]&4;
+ int original=width==224 && left==-48 && background_shift==0 && line>=0;
+ int background_ready=0;
+ uint32_t background[224];
 
  /* The title signature fixes Plane A at 64x32 tiles. Horizontal scroll
   * stays fixed across this raster, and vertical scroll changes only at
@@ -168,8 +200,14 @@ void db1_title_art_row(const GVDP *v,int line,uint32_t *out,int width,int left,i
    if(!sprites[dx]){
     unsigned attr=word(v,name_row+2*(px/8)),tile=attr&2047;
     unsigned opaque=pattern_pixel(v,attr,px&7,py&7);
-    if(!opaque||(i>=0&&tile>=0x102&&tile<=0x262))
-     out[dx]=db1_title_art_background_pixel(v,x,line);
+    if(!opaque||(i>=0&&tile>=0x102&&tile<=0x262)){
+     if(original){
+      if(!background_ready){original_background_row(v,line,background);background_ready=1;}
+      out[dx]=background[dx];
+     }else{
+      out[dx]=db1_title_art_background_pixel(v,x,line);
+     }
+    }
    }
    if(alpha)out[dx]=db1_title_art_alpha(out[dx],mapped(v,&logo,i),alpha);
    else if(i>=0)out[dx]|=0xff000000u;

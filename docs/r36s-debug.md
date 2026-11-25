@@ -87,6 +87,8 @@ En el laboratorio Windows puedes pasar el mismo número con `--trace-raster-fram
 
 La marca `[R36S-68K-PEAK]` identifica la línea más costosa del 68000 dentro del cuadro elegido. Incluye el tiempo, el número de instrucciones retiradas y los PC de entrada y salida. Úsala junto con el total del 68000 para distinguir un tramo aislado de un costo que se reparte a lo largo del cuadro.
 
+`[R36S-RASTER-COMPOSE]` desglosa la composición de capas empaquetadas y la salida por la ruta indexada dentro de `video_us`. Las fases se miden en el cuadro elegido con `GENESIS_R36S_TRACE_RASTER_FRAME`. Usa esa medición para calcular cuánto trabajo podría solaparse con la CPU en otro núcleo. El tiempo restante incluye la lectura de planos y patrones, la evaluación de sprites y las rutas de salida que no usan la entrega indexada.
+
 ## Lee y compara
 
 ```sh
@@ -120,3 +122,5 @@ En dos pares de recorridos de 6.200 cuadros hasta el combate de Normal 1, bajo Q
 En DB1, `DYNA_DB1_POLL_TAILS=1` habilita otro experimento. Agrupa la prueba de bits o la comparación y el salto de dos bucles de espera. Cada lectura del VDP o de RAM sigue pasando por la ruta habitual. El motor exige que coincidan los descriptores y las palabras ejecutadas y que el tramo termine antes del próximo límite de la CPU. Una interrupción pendiente, el bit de traza o una discrepancia conserva la ejecución individual.
 
 En la primera comparación de 6.200 cuadros con el mismo binario, activar la agrupación elevó el promedio de 82,32 a 86,95 FPS y bajó el P99 de 17,92 a 16,90 ms. En los cuadros 5.220–6.119, el peor cuadro pasó de 31,89 a 19,93 ms. Al invertir el orden, la referencia sufrió un pico de 272,14 ms fuera de combate y se ejecutó más lento. La cifra de esa réplica tiene más variación ambiental. Los cuatro recorridos conservaron las huellas de estado y audio, además de las de imagen de los cuadros 3.100 y 6.200. El experimento está desactivado de forma predeterminada.
+
+`DYNA_DB1_RAM_POLL_BATCHES=1` y `DYNA_DB1_VDP_POLL_BATCHES=1` habilitan las vueltas completas de dos bucles de espera de DB1. Los bloques verifican las palabras ejecutadas y conservan cada lectura del bus. Agrupan hasta ocho vueltas dentro del presupuesto de la línea. La traza del 68000, las interrupciones y los límites de ciclos o de vigilancia conservan la ejecución ordinaria. Una comparación de 6.200 cuadros en QEMU conservó las huellas de estado, audio e imagen. La carga del PC varió entre pasadas y falta medir el rendimiento en la GA36.

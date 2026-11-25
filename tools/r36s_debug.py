@@ -30,6 +30,7 @@ SLOW_SIM_SUMMARY = re.compile(r"\[HOST-SLOW-SIM-SUMMARY\] events=(\d+) retained=
 M68K_PEAK = re.compile(r"\[R36S-68K-PEAK\] frame=(\d+) line=(\d+) us=(\d+) "
                        r"instructions=(\d+) pc_start=([\da-f]+) pc_end=([\da-f]+)", re.I)
 RASTER = re.compile(r"\[R36S-RASTER\] frame=(\d+) m68k_us=(\d+) z80_us=(\d+) video_us=(\d+) irq_us=(\d+)")
+RASTER_COMPOSE = re.compile(r"\[R36S-RASTER-COMPOSE\] frame=(\d+) packed_us=(\d+) indexed_sink_us=(\d+)")
 
 
 def percentile(values, fraction):
@@ -136,10 +137,14 @@ def summarize(path, start_frame=0, retain_windows=False):
                                    "wall_ms": int(match[3]) / 1000, "instructions": int(match[4]),
                                    "pc_start": match[5], "pc_end": match[6]})
             if (match := RASTER.search(line)) and int(match[1]) >= start_frame:
-                data.setdefault("raster_frames", {})[match[1]] = {
+                data.setdefault("raster_frames", {}).setdefault(match[1], {}).update({
                     name: int(value) / 1000
                     for name, value in zip(("m68k", "z80", "video", "irq"), match.groups()[1:])
-                }
+                })
+            if (match := RASTER_COMPOSE.search(line)) and int(match[1]) >= start_frame:
+                data.setdefault("raster_frames", {}).setdefault(match[1], {}).update(
+                    packed_compose=int(match[2]) / 1000, indexed_sink=int(match[3]) / 1000
+                )
             if line.startswith(("[evidence]", "[progress-autosave]", "SDL_Init:", "SDL_CreateWindow:",
                                 "SDL_CreateRenderer:", "[SDL-FAULT]", "[HOST-TIMING]")):
                 if len(data["diagnostics"]) < 40 and line not in data["diagnostics"]:
