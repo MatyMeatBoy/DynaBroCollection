@@ -1,10 +1,12 @@
+#define SDL_MAIN_HANDLED
 #include "db1_original_title.h"
+#include "engine_pool.h"
 #include <assert.h>
 #include <stddef.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
-static int ready=1,geometry_calls,row_calls;
+static int ready=1,geometry_calls;static _Atomic int row_calls;
 _Alignas(uint32_t) static unsigned char buffer[(320*4+28)*224],before[sizeof buffer];
 static GVDP vdp,snapshot;
 int db1_title_art_logo_ready(void){return ready;}
@@ -23,6 +25,8 @@ int main(void){
  assert(!db1_original_title_active(&vdp,0,0));assert(!db1_original_title_active(&vdp,1,1));
  ready=0;assert(!db1_original_title_active(&vdp,1,0));ready=1;
  vdp.reg[0]=0;assert(!db1_original_title_active(&vdp,1,0));vdp=snapshot;
+ /* Serial, then the worker pool: rows are disjoint, so both match exactly. */
+ for(int workers=0;workers<=3;workers+=3){genesis_pool_configure(workers);
  for(int pitch=1280;pitch<=1308;pitch+=28){
   fill();geometry_calls=row_calls=0;
   assert(db1_original_title_render(&vdp,(uint32_t*)buffer,320,224,pitch,1,0));
@@ -36,6 +40,8 @@ int main(void){
    assert(pixel==(0xff000000u|((unsigned)y<<12)|(unsigned)x));
   }
  }
+ }
+ genesis_pool_shutdown();
  const int invalid[][5]={{320,224,INT_MAX-3,1,0},{319,224,1280,1,0},{321,224,1284,1,0},{320,223,1280,1,0},{320,225,1280,1,0},{320,224,-1,1,0},{320,224,1276,1,0},{320,224,1281,1,0},{320,224,1280,0,0},{320,224,1280,1,1}};
  for(unsigned i=0;i<sizeof invalid/sizeof *invalid;i++){
   fill();const int*c=invalid[i];geometry_calls=row_calls=0;

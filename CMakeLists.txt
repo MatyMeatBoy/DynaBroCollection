@@ -547,8 +547,9 @@ target_compile_options(DynaDb1ProgressMigrationTest PRIVATE $<$<C_COMPILER_ID:GN
 add_test(NAME db1_progress_migration_contract COMMAND DynaDb1ProgressMigrationTest "${CMAKE_BINARY_DIR}")
 
 target_sources(DynaBrothers1AOT PRIVATE games/db1_original_title.c)
-add_executable(DynaDb1OriginalTitleTest tests/db1_original_title_test.c games/db1_original_title.c)
+add_executable(DynaDb1OriginalTitleTest tests/db1_original_title_test.c games/db1_original_title.c "${RUNNER_ROOT}/engine_pool.c")
 target_include_directories(DynaDb1OriginalTitleTest PRIVATE games "${RUNNER_ROOT}")
+target_link_libraries(DynaDb1OriginalTitleTest PRIVATE SDL2::SDL2)
 target_compile_options(DynaDb1OriginalTitleTest PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
 add_test(NAME db1_original_title_translation_contract COMMAND DynaDb1OriginalTitleTest)
 
