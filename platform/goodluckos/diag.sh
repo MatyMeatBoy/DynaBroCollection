@@ -551,7 +551,7 @@ run_leg() {
     timeout_s=$((frames / timeout_fps))
     [ "$timeout_s" -lt "$min_timeout_s" ] && timeout_s=$min_timeout_s
     timeout_s=${DIAG_TIMEOUT_S:-$timeout_s}
-    waited=0; last_size=0; last_change=$leg_start; killed=
+    waited=0; last_size=0; last_change=$leg_start; killed=; child=
     temp_max=$temp_before; freq_min=$freq_before; mem_min=$mem_before
     : >"$run/samples.tsv"
     while [ ! -f "$run/rc" ]; do
