@@ -41,6 +41,19 @@ add_executable(DynaStepLookupTest tests/step_lookup_test.c games/step_lookup.c
 target_include_directories(DynaStepLookupTest PRIVATE games "${CMAKE_CURRENT_SOURCE_DIR}/upstream/segagenesisrecomp/external/m68k-recomp-core/runtime")
 target_compile_options(DynaStepLookupTest PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-UNDEBUG>)
 add_test(NAME cached_lookup_guards COMMAND DynaStepLookupTest)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/db1step/db1step_module.c" AND NOT CMAKE_CROSSCOMPILING)
+    set(_poll_parts)
+    foreach(_part IN ITEMS 00 03 05 13 15 17)
+        list(APPEND _poll_parts "generated/db1step/db1step_part${_part}.c")
+    endforeach()
+    add_executable(DynaDb1PollTest tests/db1_poll_test.c ${_poll_parts}
+        "${CMAKE_CURRENT_SOURCE_DIR}/upstream/segagenesisrecomp/external/m68k-recomp-core/runtime/m68k_step.c")
+    target_include_directories(DynaDb1PollTest PRIVATE games generated/db1step
+        "${CMAKE_CURRENT_SOURCE_DIR}/upstream/segagenesisrecomp/external/m68k-recomp-core/runtime")
+    target_compile_options(DynaDb1PollTest PRIVATE -UNDEBUG -ffunction-sections)
+    target_link_options(DynaDb1PollTest PRIVATE -Wl,--gc-sections)
+    add_test(NAME db1_poll_differential COMMAND DynaDb1PollTest)
+endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 add_executable(DynaDb1VideoTest tests/db1_video_test.c games/db1_video.c games/db1_scenes.c games/db1_world.c games/db1_visible.c games/viewport.c)
@@ -418,6 +431,13 @@ foreach(_contract IN ITEMS title_art menu_layout hazard_effects unit_stats)
 endforeach()
 target_sources(DynaDb1title_artTest PRIVATE games/db1_scenes.c)
 target_link_libraries(DynaDb1title_artTest PRIVATE SDL2::SDL2)
+add_executable(DynaDb1TitleRowTest tests/db1_title_row_test.c games/db1_scenes.c)
+target_include_directories(DynaDb1TitleRowTest PRIVATE games "${RUNNER_ROOT}" "${RUNNER_ROOT}/include"
+    "${RUNNER_ROOT}/video" "${RUNNER_ROOT}/external/clowncommon")
+target_compile_definitions(DynaDb1TitleRowTest PRIVATE SDL_MAIN_HANDLED)
+target_compile_options(DynaDb1TitleRowTest PRIVATE -UNDEBUG)
+target_link_libraries(DynaDb1TitleRowTest PRIVATE SDL2::SDL2)
+add_test(NAME db1_title_row_differential COMMAND DynaDb1TitleRowTest)
 
 
 # One writer for shared game assets. Parallel links must not overwrite the same PNGs.

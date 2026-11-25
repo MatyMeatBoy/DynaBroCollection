@@ -45,12 +45,10 @@ static int register_only(const M68kStepModule *module, size_t index)
 }
 #endif
 
-M68kStepResult dyna_step_cached(M68kStepContext *context,const M68kStepModule *module) {
-    if(!module||!module->entries)return M68K_STEP_MISS;
-    uint32_t pc=context->state.regs.PC;
+static inline const Slot *find_slot(const M68kStepModule *module,uint32_t pc) {
     Slot *slot=&slots[((pc>>1)^((uintptr_t)module>>4))&1023u];
     if(slot->module==module&&slot->pc==pc)
-        return execute_slot(context,slot);
+        return slot;
     size_t low=0,high=module->count;
     while(low<high) {
         size_t mid=low+(high-low)/2;
@@ -62,10 +60,20 @@ M68kStepResult dyna_step_cached(M68kStepContext *context,const M68kStepModule *m
 #if defined(DYNA_DB1_REGISTER_EXPERIMENT)
             slot->register_only=register_only(module,mid);
 #endif
-            return execute_slot(context,slot);
+            return slot;
         }
     }
     /* Cache an absent descriptor, never a live opcode/extension guard miss. */
     *slot=(Slot){.module=module,.pc=pc};
-    return M68K_STEP_MISS;
+    return slot;
+}
+
+M68kStepResult dyna_step_cached(M68kStepContext *context,const M68kStepModule *module) {
+    if(!module||!module->entries)return M68K_STEP_MISS;
+    return execute_slot(context,find_slot(module,context->state.regs.PC));
+}
+
+const M68kStepEntry *dyna_step_find(const M68kStepModule *module,uint32_t pc) {
+    if(!module||!module->entries)return NULL;
+    return find_slot(module,pc)->entry;
 }

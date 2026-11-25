@@ -166,7 +166,10 @@ void db1_title_art_row(const GVDP *v,int line,uint32_t *out,int width,int left,i
  int scroll_row=mode==0?0:mode==2?raster&~7:raster;
  unsigned scroll=word(v,((v->reg[13]&63)<<10)+scroll_row*4)&1023;
  int column_scroll=v->reg[11]&4;
- int original=width==224 && left==-48 && background_shift==0 && line>=0;
+ /* DYNA_DB1_TITLE_ROW=0 restores the per-pixel background sampler. */
+ static int row_background=-1;
+ if(row_background<0){const char *option=getenv("DYNA_DB1_TITLE_ROW");row_background=!(option&&!strcmp(option,"0"));}
+ int original=row_background && width==224 && left==-48 && background_shift==0 && line>=0;
  int background_ready=0;
  uint32_t background[224];
 

@@ -89,6 +89,14 @@ La marca `[R36S-68K-PEAK]` identifica la línea más costosa del 68000 dentro de
 
 `[R36S-RASTER-COMPOSE]` desglosa la composición de capas empaquetadas y la salida por la ruta indexada dentro de `video_us`. Las fases se miden en el cuadro elegido con `GENESIS_R36S_TRACE_RASTER_FRAME`. Usa esa medición para calcular cuánto trabajo podría solaparse con la CPU en otro núcleo. El tiempo restante incluye la lectura de planos y patrones, la evaluación de sprites y las rutas de salida que no usan la entrega indexada.
 
+## Interruptores de 68000 y titulo (pendientes de la GA36)
+
+`DYNA_NATIVE_CHAIN=1` ejecuta instrucciones consecutivas del cartucho dentro de una sola llamada del bucle, con un unico `setjmp`. Cada frontera publica registros, compara las palabras vivas y cuenta ciclos; la cadena termina en los PC observados, con interrupcion retenida, traza, STOP o al agotar el presupuesto de la linea. Viene desactivado: falta comparar huellas de estado, audio e imagen en ARMv7 y medir el rendimiento.
+
+`DYNA_DB1_POLL_TAILS`, `DYNA_DB1_RAM_POLL_BATCHES` y `DYNA_DB1_VDP_POLL_BATCHES` siguen desactivados salvo valor `1`. `tests/db1_poll_test.c` compara los lotes y las colas con las operaciones generadas ejecutadas una a una (registros, ciclos y lecturas del bus), con las guardas del motor simuladas.
+
+`DYNA_DB1_TITLE_ROW=0` vuelve al muestreo por pixel del fondo del titulo; el compositor por filas esta activo por defecto y `tests/db1_title_row_test.c` lo compara con el muestreador.
+
 ## Lee y compara
 
 ```sh

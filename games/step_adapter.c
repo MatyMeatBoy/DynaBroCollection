@@ -11,6 +11,7 @@
 #include "native_interruptible.h"
 #include "video/genesis_machine.h"
 #include "m68k_step.h"
+#include "m68k_step_chain.h"
 #include "app_config.h"
 #include "input_map.h"
 #include "gamepad.h"
@@ -24,6 +25,9 @@
 #include "achievement_ui.h"
 #include "achievement_smoke.h"
 #include DYNA_LANGUAGE_HEADER
+#ifndef DYNA_CHAIN_DEFAULT
+#define DYNA_CHAIN_DEFAULT 0
+#endif
 #if RECOMP_LAUNCHER
 #include "recomp_runtime_ui.h"
 static const char *const controller_choices[]={"Automatic","Custom SDL bindings","M30 Bluetooth / DirectInput","M30 Mini 2.4GHz receiver","M30 XInput"};
@@ -163,150 +167,87 @@ extern void db1step_at_0028DA(M68kStepContext *);
 extern void db1step_at_0028DE(M68kStepContext *);
 extern void db1step_at_0028E2(M68kStepContext *);
 
-static void vdp_poll_tail(M68kStepContext *ctx)
-{
-    db1step_at_000786(ctx);
-    db1step_at_00078A(ctx);
-}
-
-static void ram_poll_tail(M68kStepContext *ctx)
-{
-    db1step_at_0028DE(ctx);
-    db1step_at_0028E2(ctx);
-}
-
-static const M68kStepEntry vdp_poll_read = {0x0780, {0x3039,0x00c0,0x0004}, 3,16,db1step_at_000780};
-static const M68kStepEntry vdp_poll_test = {0x0786, {0x0800,0x0003}, 2,10,db1step_at_000786};
-static const M68kStepEntry vdp_poll_branch = {0x078a, {0x67f4}, 1,10,db1step_at_00078A};
-static const M68kStepEntry ram_poll_read = {0x28da, {0x102d,0x0018}, 2,12,db1step_at_0028DA};
-static const M68kStepEntry ram_poll_test = {0x28de, {0x0c00,0x0001}, 2,8,db1step_at_0028DE};
-static const M68kStepEntry ram_poll_branch = {0x28e2, {0x65f6}, 1,10,db1step_at_0028E2};
-static const M68kStepEntry *const vdp_poll_entries[] = {&vdp_poll_test, &vdp_poll_branch};
-static const M68kStepEntry *const ram_poll_entries[] = {&ram_poll_test, &ram_poll_branch};
-static const M68kStepFlowSpan vdp_poll = {vdp_poll_entries,vdp_poll_tail,2,20};
-static const M68kStepFlowSpan ram_poll = {ram_poll_entries,ram_poll_tail,2,18};
-
-static const M68kStepEntry *poll_entry(const M68kStepModule *module, uint32_t pc)
-{
-    size_t low=0, high=module->count;
-    while (low<high) {
-        size_t middle=low+(high-low)/2;
-        const M68kStepEntry *entry=&module->entries[middle];
-        if (entry->pc==pc) return entry;
-        if (entry->pc<pc) low=middle+1;
-        else high=middle;
-    }
-    return NULL;
-}
-
-static int poll_entry_matches_catalog(const M68kStepEntry *expected)
-{
-    const M68kStepEntry *actual=poll_entry(&DYNA_STEP_MODULE,expected->pc);
-    return actual && !poll_entry(&db1jp_module,expected->pc) &&
-           actual->execute==expected->execute && actual->cycles==expected->cycles &&
-           actual->word_count==expected->word_count &&
-           !memcmp(actual->words,expected->words,expected->word_count*sizeof(expected->words[0]));
-}
-
-static int poll_tail_matches_catalog(const M68kStepFlowSpan *tail)
-{
-    for (unsigned i=0; i<tail->count; ++i)
-        if (!poll_entry_matches_catalog(tail->entries[i])) return 0;
-    return 1;
-}
-
-static unsigned retire_poll_batch(M68kStepContext *ctx,const M68kStepEntry *branch,
-                                  unsigned iterations,unsigned iteration_cycles,
-                                  int taken,unsigned *cycles)
-{
-    copy_registers(&ctx->state.regs,&g_cpu);
-    ctx->state.instruction_pc=branch->pc;
-    ctx->state.fault_opcode=branch->words[0];
-    ctx->state.exception_vector=0;
-    ctx->charge=taken?10:8;
-    *cycles=iteration_cycles*iterations-(taken?0:2);
-    ctx->state.cycles+=*cycles;
-    unsigned retired=GENESIS_POLL_INSTRUCTIONS*iterations;
-    ctx->state.instructions+=retired;
-    return retired;
-}
-
-static unsigned try_ram_poll_batch(M68kStepContext *ctx, unsigned *cycles)
-{
-    static const uint8_t code[]={0x10,0x2d,0x00,0x18,0x0c,0x00,0x00,0x01,0x65,0xf6};
-    if (g_cpu.PC!=ram_poll_read.pc || (g_cpu.SR&0x8000) ||
-        ctx->state.stopped || ctx->state.fault || ctx->fault_escape) return 0;
-    uint32_t address=(g_cpu.A[5]+24u)&0xffffffu;
-    if (address<0xff0000u) return 0;
-    const unsigned iteration_cycles=30;
-    unsigned limit=genesis_native_poll_iterations(iteration_cycles,0);
-    if (!limit) return 0;
-    const uint8_t *live=cartridge_code_span(NULL,g_cpu.PC,sizeof code);
-    if (!live || memcmp(live,code,sizeof code)) return 0;
-
-    /* MOVE.B (24,A5),D0; CMP.B #1,D0; BCS.S back. Every read still
-     * uses the ordinary bus and keeps its watchdog and history event. */
-    unsigned iterations=0;
-    uint8_t value;
-    do {
-        value=m68k_read8(address);
-        ++iterations;
-    } while (!value && iterations<limit);
-    uint8_t difference=(uint8_t)(value-1);
-    unsigned ccr=(!value?1u:0u)|(value==0x80?2u:0u)|
-                 (!difference?4u:0u)|(difference&0x80?8u:0u);
-    g_cpu.D[0]=(g_cpu.D[0]&0xffffff00u)|value;
-    g_cpu.SR=(uint16_t)((g_cpu.SR&~15u)|ccr);
-    g_cpu.PC=value?ram_poll_branch.pc+2:ram_poll_read.pc;
-    return retire_poll_batch(ctx,&ram_poll_branch,iterations,iteration_cycles,!value,cycles);
-}
-
-static unsigned try_vdp_poll_batch(M68kStepContext *ctx, unsigned *cycles)
-{
-    static const uint8_t code[]={0x30,0x39,0x00,0xc0,0x00,0x04,0x08,0x00,0x00,0x03,0x67,0xf4};
-    if (g_cpu.PC!=vdp_poll_read.pc || (g_cpu.SR&0x8000) ||
-        ctx->state.stopped || ctx->state.fault || ctx->fault_escape) return 0;
-    const unsigned iteration_cycles=36;
-    const uint32_t status_port=0xc00004;
-    unsigned limit=genesis_native_poll_iterations(iteration_cycles,status_port);
-    if (!limit) return 0;
-    const uint8_t *live=cartridge_code_span(NULL,g_cpu.PC,sizeof code);
-    if (!live || memcmp(live,code,sizeof code)) return 0;
-
-    /* MOVE.W status,D0; BTST #3,D0; BEQ.S back. Do not combine the
-     * status reads: each advances the VDP control-port side effects. */
-    unsigned iterations=0;
-    uint16_t value;
-    do {
-        value=m68k_read16(status_port);
-        ++iterations;
-    } while (!(value&8) && iterations<limit);
-    int taken=!(value&8);
-    g_cpu.D[0]=(g_cpu.D[0]&0xffff0000u)|value;
-    g_cpu.SR=(uint16_t)((g_cpu.SR&~15u)|(taken?4u:0u)|(value&0x8000?8u:0u));
-    g_cpu.PC=taken?vdp_poll_read.pc:vdp_poll_branch.pc+2;
-    return retire_poll_batch(ctx,&vdp_poll_branch,iterations,iteration_cycles,taken,cycles);
-}
-
-/* Both tails follow an ordinary bus read and touch only CCR/PC. The four
- * addresses have no game observer or alternate Japanese catalog entry. */
-static int try_poll_tail(M68kStepContext *ctx, unsigned *cycles)
-{
-    const M68kStepFlowSpan *span;
-    switch (g_cpu.PC) {
-    case 0x0786: span=&vdp_poll; break;
-    case 0x28de: span=&ram_poll; break;
-    default: return 0;
-    }
-    if (!genesis_native_poll_tail_ready(span->cycles)) return 0;
-    copy_registers(&ctx->state.regs,&g_cpu);
-    uint64_t before=ctx->state.cycles;
-    if (m68k_step_execute_flow_span(ctx,span,span->cycles)!=M68K_STEP_OK) return 0;
-    copy_registers(&g_cpu,&ctx->state.regs);
-    *cycles=(unsigned)(ctx->state.cycles-before);
-    return 1;
-}
+#include "db1_poll.inc"
 #endif
+/* Native chain (DYNA_NATIVE_CHAIN): consecutive cartridge instructions run in
+ * one step() call under one fault frame. Each boundary still publishes the
+ * registers, compares the live words and charges the same counters; the chain
+ * ends before any boundary where something could observe or intervene. */
+static int native_chain;
+/* Every PC that retire() below (or an observer it calls) acts on. A chain
+ * never starts an instruction here, so it re-enters retire() normally.
+ * tests/test_native_chain_hooks.py compares this list with the sources. */
+static const uint32_t observed_pcs[]={
+    /* achievements */
+    0x1c40,0x1c44,0x28ae,0xa10e,0xa13c,0xa162,0x11ef4,0x11ff6,0x12224,0x12194,0xd37a,
+    0x1429e,0x14070,0x14566,0xc7a6,0xc7b8,0x3b1e,0x6f9a,0x3a38,0x3c70,0x3bb0,0x3bb4,0x3cb2,
+    /* password navigation and title menu */
+    0x1950,0x1a14,0x1e024,0x1d7b6,0x1c5a4,0x1c9ce,0x1caf6,0x1cb0c,0x1cbc4,0x1cbea,
+    0x1cc16,0x1cc5c,0x1cc7c,0x1cc80,0x1cc92,0x1cc96,0x1cb30,0x1cb34,0x1cb46,0x1cb4a,
+    0x1cb4e,0x1cb54,
+    /* progress */
+    0x1becc,0x1dd90,0x28f1a,0x28f2e,0x4913e,0x58ef2,0x1db7e,0x1db88,0x1dcec,0x1dd1a,
+    0x1dce4,0x1bd6c,0x1bd7c,0x49708,0x49908,0x49926,
+    /* DB1 video */
+    0x19980,0x1b040,0x1c7d0,0x1b42,0x1b38,0x1c04,0x1bc04,0x5db8,0x5e66,0x1ba4a,0x48ae,
+    0x48b6,0x1ec10,0x5ff6,0x62fc,0x132d8,0x13630,0x12fe6,0x13286,0x1429c,0x144f6,
+    0x15d2c,0x15e52,0x5650,0x5d62,
+    /* DB2 video, text overlays and controller trace */
+    0x4e0,0x3b64,0x3b66,0x3c78,0x7308,0x734e,0xf794,0xf728,0x425c,0x4422,0xc158,0xc298,
+    0x146c0,0x15220,0x5b278,0x5b174,0x5d3d4,0x5d57a,0x5d674,0x5d722,
+    /* decompression traces */
+    0x9828,0xfde,0x1080,
+};
+enum { CHAIN_LIMIT=0x400000 };
+static uint8_t chain_stop[CHAIN_LIMIT/16]; /* one bit per instruction word */
+static void chain_stop_at(uint32_t pc){if(pc<CHAIN_LIMIT)chain_stop[pc>>4]|=(uint8_t)(1u<<((pc>>1)&7u));}
+static inline int chain_stops(uint32_t pc){return (chain_stop[pc>>4]>>((pc>>1)&7u))&1;}
+
+static const M68kStepEntry *chain_match(const M68kStepModule *module,uint32_t pc)
+{
+    const M68kStepEntry *entry=dyna_step_find(module,pc);
+    if(!entry)return NULL;
+    const uint8_t *live=cartridge_code_span(NULL,pc,(size_t)entry->word_count*2u);
+    if(!live)return NULL;
+    for(unsigned n=0;n<entry->word_count;++n)
+        if((((unsigned)live[n*2u]<<8)|live[n*2u+1u])!=entry->words[n])return NULL;
+    return entry;
+}
+
+static const M68kStepEntry *chain_next(M68kStepContext *ctx,void *user)
+{
+    uint64_t *mark=user;
+    copy_registers(&g_cpu,&ctx->state.regs);
+    uint32_t pc=g_cpu.PC;
+    if(ctx->state.stopped || (g_cpu.SR&0x8000) || (pc&1u) || pc>=CHAIN_LIMIT ||
+       chain_stops(pc))return NULL;
+    const M68kStepEntry *entry=chain_match(&DYNA_STEP_MODULE,pc);
+#ifdef DYNA_HAS_JP
+    if(!entry)entry=chain_match(&db1jp_module,pc);
+#endif
+    if(!entry)return NULL;
+    uint64_t now=ctx->state.cycles;
+    if(!genesis_native_chain_advance((unsigned)(now-*mark)))return NULL;
+    *mark=now;
+    return entry;
+}
+
+/* *mark starts at the cycle count already reported to the main loop. */
+static M68kStepResult execute_native(M68kStepContext *ctx,const M68kStepModule *module,uint64_t *mark)
+{
+    if(!native_chain || ctx!=&main_cpu)return execute_module(ctx,module);
+    const M68kStepEntry *entry=dyna_step_find(module,ctx->state.regs.PC);
+    return entry?m68k_step_execute_chain(ctx,entry,chain_next,mark):M68K_STEP_MISS;
+}
+/* "0" disables, "1" enables, anything else keeps the build default. */
+static int switch_option(const char *name,int fallback)
+{
+    const char *value=getenv(name);
+    if(value && !strcmp(value,"0"))return 0;
+    if(value && !strcmp(value,"1"))return 1;
+    return fallback;
+}
+
 static int retire(void *user,unsigned *cycles) {
     M68kStepContext *ctx=user;
 #ifdef DYNA_HAS_JP
@@ -429,14 +370,14 @@ static int retire(void *user,unsigned *cycles) {
             copy_registers(&g_cpu,&ctx->state.regs);
         }
     }
-    M68kStepResult result=execute_module(ctx,&DYNA_STEP_MODULE);
+    M68kStepResult result=execute_native(ctx,&DYNA_STEP_MODULE,&before);
 #ifdef DYNA_HAS_JP
     if(result==M68K_STEP_MISS)
-        result=execute_module(ctx,&db1jp_module);
+        result=execute_native(ctx,&db1jp_module,&before);
 #endif
 #ifdef DYNA_HAS_OVERLAY
     if(result==M68K_STEP_MISS)
-        result=execute_module(ctx,&db2overlay_module);
+        result=execute_native(ctx,&db2overlay_module,&before);
 #endif
     if(result==M68K_STEP_MISS && DYNA_ENTRY==0x738u && g_cpu.PC==0xFF0070u)
         result=m68k_step_execute(ctx,&dyna_db2_ram_return);
@@ -500,6 +441,23 @@ static void entry(void) {
     const char *code_span = getenv("DYNA_AOT_CODE_SPAN");
     if (!code_span || strcmp(code_span, "0"))
         m68k_step_code_span(&main_cpu, cartridge_code_span);
+    native_chain=main_cpu.code_span && cached_lookup &&
+                 switch_option("DYNA_NATIVE_CHAIN",DYNA_CHAIN_DEFAULT);
+    memset(chain_stop,0,sizeof chain_stop);
+    for(size_t n=0;n<sizeof observed_pcs/sizeof observed_pcs[0];++n)chain_stop_at(observed_pcs[n]);
+#ifdef DYNA_HAS_JP
+    /* Enabled wait-loop paths are taken from retire(), so stop at their heads. */
+    if(ram_poll_batches)chain_stop_at(ram_poll_read.pc);
+    if(vdp_poll_batches)chain_stop_at(vdp_poll_read.pc);
+    if(poll_tails){chain_stop_at(ram_poll_test.pc);chain_stop_at(vdp_poll_test.pc);}
+#endif
+    fprintf(stderr,"[68k] native_chain=%d poll_tails=%d ram_poll_batches=%d vdp_poll_batches=%d\n",
+            native_chain,
+#ifdef DYNA_HAS_JP
+            poll_tails,ram_poll_batches,vdp_poll_batches);
+#else
+            0,0,0);
+#endif
     genesis_native_mainloop(DYNA_ENTRY,retire,&main_cpu);
 }
 static void interrupt(uint32_t pc,unsigned level) {
