@@ -7,8 +7,15 @@
  *   password=SECRET   (used once: exchanged for a token, then removed)
  *   submit=1          (0 = evaluate and show unlocks without sending them)
  * The token is kept in retroachievements.auth: DPAPI-encrypted for this
- * Windows user, a 0600 file elsewhere. HTTPS (WinHTTP) exists on Windows
- * only; other builds stay offline and say so in the status. Softcore only. */
+ * Windows user, a 0600 file elsewhere. HTTPS: WinHTTP on Windows, OpenSSL
+ * opened at run time on Linux (dyna_ra_https_linux.inc). Softcore only.
+ *
+ * Offline first: the set definitions and badges are cached in ra-cache/ the
+ * first time they are fetched (or by tools/ra_card_link.py from a PC). With
+ * no network the session signs in from the saved token, loads the cached set
+ * and evaluates locally; unlocks pop at once, are recorded in
+ * retroachievements_unlocked.txt (so they stay unlocked) and wait in
+ * retroachievements_pending.txt until the server confirms them. */
 #include "dyna_rc_prefix.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -17,6 +24,7 @@
 #include <wincrypt.h>
 #include <direct.h>
 #else
+#include <stddef.h>
 #include <sys/stat.h>
 static void SecureZeroMemory(void *p, size_t n) {
     volatile unsigned char *b = (volatile unsigned char *)p;
@@ -35,8 +43,11 @@ static void SecureZeroMemory(void *p, size_t n) {
 #include "rc_hash.h"
 #include "rc_api_runtime.h"
 
+enum { JOB_PLAIN, JOB_LOGIN, JOB_SETS, JOB_SESSION, JOB_BADGE };
 typedef struct DynaRaJob {
     struct DynaRaJob *next;
+    int kind;
+    char key[96];
     char *url, *post, *content_type, *body;
     size_t body_size;
     int status;
@@ -52,10 +63,14 @@ struct DynaRa {
     void *userdata;
     DynaRaJob *jobs;
     char directory[1024], hash[33], status[512];
-    char notices[4][512];
+    char notices[4][512], notice_badges[4][1100];
     unsigned notice_head, notice_count;
     char username[128], token[128];
-    int enabled, submit, busy, closing, invalidated, loaded;
+    int enabled, submit, busy, closing, invalidated, loaded, offline;
+    unsigned game_id;
+    rc_client_achievement_list_t *list;
+    const rc_client_achievement_t **items;
+    unsigned item_count;
 };
 
 static void set_status(DynaRa *ra, const char *text) {
@@ -63,12 +78,13 @@ static void set_status(DynaRa *ra, const char *text) {
     fprintf(stderr, "[retroachievements] %s\n", ra->status);
 }
 
-static void push_notice(DynaRa *ra, const char *title, const char *description) {
+static void push_notice(DynaRa *ra, const char *title, const char *description, const char *badge) {
     unsigned slot;
     if (ra->notice_count == 4) { ra->notice_head = (ra->notice_head + 1) % 4; --ra->notice_count; }
     slot = (ra->notice_head + ra->notice_count++) % 4;
     snprintf(ra->notices[slot], sizeof ra->notices[slot], "%s\n%s", title ? title : "",
              description ? description : "");
+    snprintf(ra->notice_badges[slot], sizeof ra->notice_badges[slot], "%s", badge ? badge : "");
 }
 
 static FILE *data_file(DynaRa *ra, const char *name, const char *mode) {
@@ -187,10 +203,25 @@ static void forget_token(DynaRa *ra) {
 }
 
 /* ---- HTTPS ---------------------------------------------------------------- */
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "dyna_ra_https_linux.inc"
+#endif
 static int http_worker(void *userdata) {
     DynaRaJob *job = (DynaRaJob *)userdata;
+    {   /* DYNA_RA_OFFLINE=1: behave as if there were no network (tests). */
+        const char *offline = getenv("DYNA_RA_OFFLINE");
+        if (offline && *offline == '1') {
+            job->status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+            SDL_AtomicSet(&job->done, 1);
+            return 0;
+        }
+    }
 #ifndef _WIN32
+#if defined(__linux__) && !defined(__ANDROID__)
+    https_linux(job);
+#else
     job->status = RC_API_SERVER_RESPONSE_RETRYABLE_CLIENT_ERROR;
+#endif
     SDL_AtomicSet(&job->done, 1);
     return 0;
 #else
@@ -266,6 +297,213 @@ static char *dup_text(const char *s) {
     return d;
 }
 
+/* ---- offline cache (ra-cache/) and local unlocks ------------------------- */
+static void make_dir(DynaRa *ra, const char *relative) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s", ra->directory, relative);
+#ifdef _WIN32
+    {
+        wchar_t wide[1200];
+        if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, 1200)) _wmkdir(wide);
+    }
+#else
+    mkdir(path, 0700);
+#endif
+}
+
+static int cache_write(DynaRa *ra, const char *key, const char *data, size_t size) {
+    char name[160];
+    FILE *f;
+    int ok;
+    make_dir(ra, "ra-cache");
+    make_dir(ra, "ra-cache/badges");
+    snprintf(name, sizeof name, "ra-cache/%s", key);
+    if (!(f = data_file(ra, name, "wb"))) return 0;
+    ok = fwrite(data, 1, size, f) == size;
+    fclose(f);
+    return ok;
+}
+
+static char *cache_read(DynaRa *ra, const char *key, size_t *size) {
+    char name[160], *data = NULL;
+    long length;
+    FILE *f;
+    snprintf(name, sizeof name, "ra-cache/%s", key);
+    *size = 0;
+    if (!(f = data_file(ra, name, "rb"))) return NULL;
+    if (fseek(f, 0, SEEK_END) == 0 && (length = ftell(f)) > 0 && length < (8L << 20) &&
+        fseek(f, 0, SEEK_SET) == 0 && (data = (char *)malloc((size_t)length + 1)) != NULL) {
+        *size = fread(data, 1, (size_t)length, f);
+        data[*size] = 0;
+    }
+    fclose(f);
+    return data;
+}
+
+static int cache_exists(DynaRa *ra, const char *key) {
+    char name[160];
+    FILE *f;
+    snprintf(name, sizeof name, "ra-cache/%s", key);
+    if (!(f = data_file(ra, name, "rb"))) return 0;
+    fclose(f);
+    return 1;
+}
+
+static void cache_path(DynaRa *ra, const char *key, char *out, size_t size) {
+    snprintf(out, size, "%s/ra-cache/%s", ra->directory, key);
+}
+
+/* A form parameter of a request body ("r=login2&u=...&m=hash"); only
+ * [A-Za-z0-9] values (request names, ids, hashes) are accepted. */
+static int post_param(const char *post, const char *name, char *out, size_t size) {
+    size_t len = strlen(name);
+    for (const char *p = post; p && *p;) {
+        if (!strncmp(p, name, len) && p[len] == '=') {
+            const char *v = p + len + 1, *end = strchr(v, '&');
+            size_t n = end ? (size_t)(end - v) : strlen(v);
+            if (n >= size) return 0;
+            memcpy(out, v, n);
+            out[n] = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (!((out[i] >= '0' && out[i] <= '9') || (out[i] >= 'a' && out[i] <= 'z') ||
+                      (out[i] >= 'A' && out[i] <= 'Z'))) return 0;
+            return 1;
+        }
+        p = strchr(p, '&');
+        if (p) ++p;
+    }
+    return 0;
+}
+
+/* retroachievements_unlocked.txt: "user game id when" for each unlock made
+ * on this device, so an offline session (or one before the server confirms)
+ * keeps it unlocked instead of awarding it again. */
+#define RA_UNLOCKED "retroachievements_unlocked.txt"
+static void unlocked_add(DynaRa *ra, unsigned game, uint32_t id) {
+    FILE *f = data_file(ra, RA_UNLOCKED, "a");
+    if (!f) return;
+    fprintf(f, "%s %u %u %lld\n", ra->username, game, (unsigned)id, (long long)time(NULL));
+    fclose(f);
+}
+
+typedef struct { uint32_t id; long long when; } RaUnlock;
+static size_t unlock_list_add(RaUnlock *list, size_t n, size_t cap, uint32_t id, long long when) {
+    for (size_t i = 0; i < n; ++i) if (list[i].id == id) return n;
+    if (id && n < cap) { list[n].id = id; list[n].when = when; ++n; }
+    return n;
+}
+
+/* The startsession reply rc_client sees: the server's unlocks (live or
+ * cached) plus this device's own, so nothing earned pops a second time. */
+static char *session_body(DynaRa *ra, const char *server, size_t *size) {
+    static RaUnlock list[2048];
+    size_t n = 0, cap = sizeof list / sizeof list[0], used;
+    char line[256], *out;
+    FILE *f;
+    for (const char *p = server ? strstr(server, "\"ID\":") : NULL; p; p = strstr(p + 5, "\"ID\":")) {
+        const char *next = strstr(p + 5, "\"ID\":"), *when = strstr(p, "\"When\":");
+        long long t = when && (!next || when < next) ? atoll(when + 7) : 0;
+        n = unlock_list_add(list, n, cap, (uint32_t)strtoul(p + 5, NULL, 10), t);
+    }
+    if ((f = data_file(ra, RA_UNLOCKED, "r")) != NULL) {
+        while (fgets(line, sizeof line, f)) {
+            char user[128];
+            unsigned game, id;
+            long long when;
+            if (sscanf(line, "%127s %u %u %lld", user, &game, &id, &when) == 4 &&
+                game == ra->game_id && !strcmp(user, ra->username))
+                n = unlock_list_add(list, n, cap, id, when);
+        }
+        fclose(f);
+    }
+    out = (char *)malloc(128 + n * 48);
+    if (!out) return NULL;
+    used = (size_t)sprintf(out, "{\"Success\":true,\"Unlocks\":[");
+    for (size_t i = 0; i < n; ++i)
+        used += (size_t)sprintf(out + used, "%s{\"ID\":%u,\"When\":%lld}", i ? "," : "",
+                                (unsigned)list[i].id, list[i].when);
+    used += (size_t)sprintf(out + used, "],\"HardcoreUnlocks\":[],\"ServerNow\":%lld}", (long long)time(NULL));
+    *size = used;
+    return out;
+}
+
+static void replace_body(DynaRaJob *job, char *body, size_t size) {
+    if (job->body) { SecureZeroMemory(job->body, job->body_size); free(job->body); }
+    job->body = body;
+    job->body_size = size;
+    job->status = 200;
+}
+
+/* Runs on the owning thread before rcheevos sees a reply. */
+static void offline_fixup(DynaRa *ra, DynaRaJob *job) {
+    int ok = job->status == 200 && job->body && strstr(job->body, "\"Success\":true");
+    int network_failed = job->status <= 0 || job->status >= 500;
+    char *body;
+    size_t size;
+    switch (job->kind) {
+    case JOB_LOGIN:
+        if (network_failed && ra->username[0] && ra->token[0]) {
+            /* Signed in before: the saved token is enough to play offline. */
+            body = (char *)malloc(600);
+            if (!body) break;
+            size = (size_t)snprintf(body, 600, "{\"Success\":true,\"User\":\"%s\",\"Token\":\"%s\","
+                                    "\"Score\":0,\"SoftcoreScore\":0,\"Messages\":0}", ra->username, ra->token);
+            replace_body(job, body, size);
+            ra->offline = 1;
+        }
+        break;
+    case JOB_SETS:
+        if (ok) cache_write(ra, job->key, job->body, job->body_size);
+        else if (network_failed && (body = cache_read(ra, job->key, &size)) != NULL) {
+            replace_body(job, body, size);
+            ra->offline = 1;
+        }
+        break;
+    case JOB_SESSION: {
+        char *cached = NULL;
+        size_t cached_size;
+        if (ok) cache_write(ra, job->key, job->body, job->body_size);
+        else if (network_failed) { cached = cache_read(ra, job->key, &cached_size); ra->offline = 1; }
+        else break;
+        body = session_body(ra, ok ? job->body : cached, &size);
+        free(cached);
+        if (body) replace_body(job, body, size);
+        break;
+    }
+    case JOB_BADGE:
+        if (job->status == 200 && job->body && job->body_size > 8 && !memcmp(job->body, "\x89PNG", 4))
+            cache_write(ra, job->key, job->body, job->body_size);
+        break;
+    default:
+        break;
+    }
+}
+
+static void no_reply(const rc_api_server_response_t *response, void *userdata) { (void)response; (void)userdata; }
+
+static void job_append(DynaRa *ra, DynaRaJob *job) {
+    DynaRaJob **tail;
+    for (tail = &ra->jobs; *tail; tail = &(*tail)->next) {}
+    *tail = job;
+}
+
+/* Badge images for the list and toasts: fetched once, then from the cache. */
+static void fetch_badge(DynaRa *ra, const char *name, int locked) {
+    char key[96], url[200];
+    DynaRaJob *job;
+    if (!name || !*name || strlen(name) > 40 || strpbrk(name, "/\\.")) return;
+    snprintf(key, sizeof key, "badges/%s%s.png", name, locked ? "_lock" : "");
+    if (cache_exists(ra, key) || ra->offline || ra->closing) return;
+    if (!(job = (DynaRaJob *)calloc(1, sizeof *job))) return;
+    snprintf(url, sizeof url, "https://media.retroachievements.org/Badge/%s%s.png", name, locked ? "_lock" : "");
+    job->url = dup_text(url);
+    job->kind = JOB_BADGE;
+    snprintf(job->key, sizeof job->key, "%s", key);
+    job->callback = no_reply;
+    if (!job->url) { free(job); return; }
+    job_append(ra, job);
+}
+
 static void server_call(const rc_api_request_t *request, rc_client_server_callback_t callback,
                         void *callback_data, rc_client_t *client) {
     DynaRa *ra = (DynaRa *)rc_client_get_userdata(client);
@@ -279,6 +517,21 @@ static void server_call(const rc_api_request_t *request, rc_client_server_callba
     job->post = dup_text(request->post_data);
     job->content_type = dup_text(request->content_type);
     job->callback = callback; job->callback_data = callback_data;
+    if (request->post_data) {
+        char r[32], m[40], g[16];
+        if (post_param(request->post_data, "r", r, sizeof r)) {
+            if (!strcmp(r, "login2")) job->kind = JOB_LOGIN;
+            else if (!strcmp(r, "achievementsets") && (post_param(request->post_data, "m", m, sizeof m) ||
+                                                       post_param(request->post_data, "g", m, sizeof m))) {
+                job->kind = JOB_SETS;
+                snprintf(job->key, sizeof job->key, "achievementsets-%s.json", m);
+            } else if (!strcmp(r, "startsession") && post_param(request->post_data, "g", g, sizeof g)) {
+                job->kind = JOB_SESSION;
+                ra->game_id = (unsigned)strtoul(g, NULL, 10);
+                snprintf(job->key, sizeof job->key, "startsession-%s.json", g);
+            }
+        }
+    }
     if (!job->url || (request->post_data && !job->post)) {
         job->status = RC_API_SERVER_RESPONSE_CLIENT_ERROR;
         SDL_AtomicSet(&job->done, 1);
@@ -382,19 +635,58 @@ static void pending_flush(DynaRa *ra) {
     }
 }
 
+/* ---- achievement list for the UI ---------------------------------------- */
+static void list_free(DynaRa *ra) {
+    if (ra->list) rc_client_destroy_achievement_list(ra->list);
+    free((void *)ra->items);
+    ra->list = NULL; ra->items = NULL; ra->item_count = 0;
+}
+
+static void list_build(DynaRa *ra) {
+    unsigned total = 0, k = 0;
+    list_free(ra);
+    if (!ra->loaded) return;
+    ra->list = rc_client_create_achievement_list(ra->client, RC_CLIENT_ACHIEVEMENT_CATEGORY_CORE,
+                                                 RC_CLIENT_ACHIEVEMENT_LIST_GROUPING_LOCK_STATE);
+    if (!ra->list) return;
+    for (uint32_t b = 0; b < ra->list->num_buckets; ++b) total += ra->list->buckets[b].num_achievements;
+    ra->items = (const rc_client_achievement_t **)calloc(total ? total : 1, sizeof *ra->items);
+    if (!ra->items) { list_free(ra); return; }
+    for (uint32_t b = 0; b < ra->list->num_buckets; ++b)
+        for (uint32_t i = 0; i < ra->list->buckets[b].num_achievements; ++i)
+            ra->items[k++] = ra->list->buckets[b].achievements[i];
+    ra->item_count = k;
+}
+
+static void badge_file(DynaRa *ra, const rc_client_achievement_t *a, int unlocked, char *out, size_t size) {
+    char key[96];
+    out[0] = 0;
+    if (!a || !a->badge_name[0] || strpbrk(a->badge_name, "/\\.")) return;
+    snprintf(key, sizeof key, "badges/%s%s.png", a->badge_name, unlocked ? "" : "_lock");
+    if (cache_exists(ra, key)) cache_path(ra, key, out, size);
+}
+
 /* ---- rc_client events ---------------------------------------------------- */
 static void on_event(const rc_client_event_t *event, rc_client_t *client) {
     DynaRa *ra = (DynaRa *)rc_client_get_userdata(client);
     switch (event->type) {
-    case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED:
+    case RC_CLIENT_EVENT_ACHIEVEMENT_TRIGGERED: {
+        char badge[1100];
         if (!event->achievement) break;
-        if (!rc_client_get_spectator_mode_enabled(client)) pending_add(ra, event->achievement->id);
-        push_notice(ra, event->achievement->title, event->achievement->description);
+        if (!rc_client_get_spectator_mode_enabled(client)) {
+            /* Unlocked here and now, network or not; the server hears later. */
+            unlocked_add(ra, ra->game_id, event->achievement->id);
+            pending_add(ra, event->achievement->id);
+        }
+        badge_file(ra, event->achievement, 1, badge, sizeof badge);
+        push_notice(ra, event->achievement->title, event->achievement->description, badge);
         fprintf(stderr, "[retroachievements] unlocked %u: %s%s\n", (unsigned)event->achievement->id,
                 event->achievement->title, ra->submit ? "" : " (not sent: submit=0)");
+        list_build(ra);
         break;
+    }
     case RC_CLIENT_EVENT_GAME_COMPLETED:
-        push_notice(ra, "Set mastered", "Every achievement in this set is unlocked.");
+        push_notice(ra, "Set mastered", "Every achievement in this set is unlocked.", NULL);
         break;
     case RC_CLIENT_EVENT_SERVER_ERROR:
         if (event->server_error) set_status(ra, event->server_error->error_message);
@@ -417,11 +709,18 @@ static void game_loaded(int result, const char *error, rc_client_t *client, void
     ra->busy = 0;
     if (result != RC_OK) { set_status(ra, error); return; }
     ra->loaded = 1;
-    snprintf(text, sizeof text, "%s: set loaded%s", game && game->title ? game->title : "Game",
+    if (game) ra->game_id = game->id;
+    snprintf(text, sizeof text, "%s: set loaded%s%s", game && game->title ? game->title : "Game",
+             ra->offline ? " offline (unlocks sync later)" : "",
              ra->submit ? "" : " (submit=0: unlocks are not sent)");
     set_status(ra, text);
-    push_notice(ra, "RetroAchievements", text);
-    pending_flush(ra);
+    push_notice(ra, "RetroAchievements", text, NULL);
+    list_build(ra);
+    for (unsigned i = 0; i < ra->item_count; ++i) {
+        fetch_badge(ra, ra->items[i]->badge_name, 0);
+        fetch_badge(ra, ra->items[i]->badge_name, 1);
+    }
+    if (!ra->offline) pending_flush(ra);
 }
 
 static void load_game(DynaRa *ra) {
@@ -439,6 +738,11 @@ static void logged_in(int result, const char *error, rc_client_t *client, void *
     if (result != RC_OK || !user) {
         if (result == RC_INVALID_CREDENTIALS || result == RC_EXPIRED_TOKEN) forget_token(ra);
         set_status(ra, error ? error : "Sign-in failed");
+        return;
+    }
+    if (ra->offline) {   /* signed in from the saved token: nothing to save */
+        set_status(ra, "Offline: playing with the saved account and cached set.");
+        load_game(ra);
         return;
     }
     snprintf(ra->username, sizeof ra->username, "%s", user->username);
@@ -469,9 +773,6 @@ DynaRa *dyna_ra_create(const char *directory, DynaRaRead read, void *userdata) {
         SecureZeroMemory(&ini, sizeof ini);
         return ra;
     }
-#ifndef _WIN32
-    set_status(ra, "This build has no HTTPS client yet: RetroAchievements stays offline.");
-#endif
     read_token(ra);
     if (ini.username[0] && ini.password[0]) {
         /* First sign-in: exchange the password for a token, then remove it. */
@@ -506,6 +807,7 @@ void dyna_ra_pump(DynaRa *ra, int evaluate) {
         rc_api_server_response_t response;
         ready = ready->next;
         if (job->thread) SDL_WaitThread(job->thread, NULL);
+        offline_fixup(ra, job);
         response.body = job->body ? job->body : "";
         response.body_length = job->body_size;
         response.http_status_code = job->status;
@@ -536,6 +838,7 @@ void dyna_ra_destroy(DynaRa *ra) {
         }
         dyna_ra_pump(ra, 0);
     }
+    list_free(ra);
     rc_client_destroy(ra->client);
     SecureZeroMemory(ra, sizeof *ra);
     free(ra);
@@ -564,6 +867,7 @@ void dyna_ra_reset(DynaRa *ra) {
 void dyna_ra_invalidate(DynaRa *ra, const char *reason) {
     if (!ra || ra->invalidated) return;
     ra->invalidated = 1;
+    list_free(ra);
     if (ra->loaded) rc_client_unload_game(ra->client);
     ra->loaded = 0;
     set_status(ra, reason);
@@ -573,9 +877,29 @@ int dyna_ra_active(const DynaRa *ra) { return ra && ra->loaded && !ra->invalidat
 const char *dyna_ra_status(const DynaRa *ra) { return ra ? ra->status : "Unavailable"; }
 const char *dyna_ra_hash(const DynaRa *ra) { return ra ? ra->hash : ""; }
 
-const char *dyna_ra_take_notice(DynaRa *ra) {
+unsigned dyna_ra_count(const DynaRa *ra) { return ra && ra->loaded && !ra->invalidated ? ra->item_count : 0; }
+
+int dyna_ra_item(DynaRa *ra, unsigned index, DynaRaItem *out) {
+    const rc_client_achievement_t *a;
+    if (!ra || !out || index >= dyna_ra_count(ra)) return 0;
+    a = ra->items[index];
+    memset(out, 0, sizeof *out);
+    out->title = a->title;
+    out->description = a->description;
+    out->points = a->points;
+    out->unlocked = (a->unlocked & RC_CLIENT_ACHIEVEMENT_UNLOCKED_SOFTCORE) != 0;
+    out->unlock_time = (long long)a->unlock_time;
+    badge_file(ra, a, out->unlocked, out->badge_path, sizeof out->badge_path);
+    return 1;
+}
+
+int dyna_ra_offline(const DynaRa *ra) { return ra && ra->offline; }
+
+const char *dyna_ra_take_notice(DynaRa *ra, char *badge, size_t badge_size) {
     static char notice[512];
+    if (badge && badge_size) badge[0] = 0;
     if (!ra || !ra->notice_count) return NULL;
+    if (badge && badge_size) snprintf(badge, badge_size, "%s", ra->notice_badges[ra->notice_head]);
     memcpy(notice, ra->notices[ra->notice_head], sizeof notice);
     ra->notice_head = (ra->notice_head + 1) % 4;
     --ra->notice_count;

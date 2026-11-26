@@ -13,7 +13,11 @@ void dyna_achievement_ui_input(int semantic,int down,int repeat);
 /* Compose on host ARGB8888 pixels after the guest pixel pipeline. */
 void dyna_achievement_ui_render(uint32_t *pixels,int w,int h,int pitch_bytes);
 void dyna_achievement_ui_reset(void);
-/* A text toast from another source (RetroAchievements), shown for 5 s after
- * any local unlock toast. */
-void dyna_achievement_ui_notify(const char *heading,const char *title,const char *detail);
+/* A toast from another source (RetroAchievements), shown for 5 s after any
+ * local unlock toast. badge_file_path: a PNG on disk, or NULL/"". */
+void dyna_achievement_ui_notify(const char *heading,const char *title,const char *detail,const char *badge_file_path);
+/* Achievements from another source, listed after the local goals. */
+typedef struct {const char *title,*description;unsigned points;int unlocked;const char *badge_path;} DynaExternalAchievement;
+void dyna_achievement_ui_set_external(const char *name,unsigned (*count)(void),
+                                      int (*item)(unsigned index,DynaExternalAchievement *out));
 #endif

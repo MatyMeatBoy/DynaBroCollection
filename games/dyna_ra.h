@@ -26,8 +26,20 @@ void dyna_ra_invalidate(DynaRa *ra, const char *reason);
 int dyna_ra_active(const DynaRa *ra);         /* signed in and a set loaded */
 const char *dyna_ra_status(const DynaRa *ra);
 const char *dyna_ra_hash(const DynaRa *ra);
-/* Next notice ("title\ndescription"), or NULL. */
-const char *dyna_ra_take_notice(DynaRa *ra);
+/* Next notice ("title\ndescription"), or NULL; badge receives the cached
+ * badge image path ("" when not downloaded yet). */
+const char *dyna_ra_take_notice(DynaRa *ra, char *badge, size_t badge_size);
+int dyna_ra_offline(const DynaRa *ra);       /* playing from the cache */
+/* The loaded set for the achievement list. */
+typedef struct {
+    const char *title, *description;
+    unsigned points;
+    int unlocked;
+    long long unlock_time;
+    char badge_path[1100];   /* cached PNG, or "" */
+} DynaRaItem;
+unsigned dyna_ra_count(const DynaRa *ra);
+int dyna_ra_item(DynaRa *ra, unsigned index, DynaRaItem *out);
 #ifdef __cplusplus
 }
 #endif

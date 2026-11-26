@@ -44,7 +44,24 @@ static uint32_t read_guest(uint32_t address, uint8_t *out, uint32_t size, void *
                                 bus->sram_present ? bus->sram_size : 0);
 }
 
-static void shutdown_ra(void) { dyna_ra_destroy(s_ra); s_ra = NULL; }
+static void shutdown_ra(void) {
+    dyna_achievement_ui_set_external(NULL, NULL, NULL);
+    dyna_ra_destroy(s_ra);
+    s_ra = NULL;
+}
+
+/* RetroAchievements in the in-game list, after the local goals. */
+static unsigned list_count(void) { return dyna_ra_count(s_ra); }
+static int list_item(unsigned index, DynaExternalAchievement *out) {
+    static DynaRaItem item;
+    if (!dyna_ra_item(s_ra, index, &item)) return 0;
+    out->title = item.title;
+    out->description = item.description;
+    out->points = item.points;
+    out->unlocked = item.unlocked;
+    out->badge_path = item.badge_path;
+    return 1;
+}
 
 void dyna_ra_session_init(const char *settings_path) {
     char dir[1024];
@@ -57,7 +74,10 @@ void dyna_ra_session_init(const char *settings_path) {
     n = sep ? (size_t)(sep - dir) : 0;
     dir[n] = 0;
     s_ra = dyna_ra_create(n ? dir : ".", read_guest, NULL);
-    if (s_ra) atexit(shutdown_ra);
+    if (s_ra) {
+        dyna_achievement_ui_set_external("RA", list_count, list_item);
+        atexit(shutdown_ra);
+    }
 }
 
 void dyna_ra_session_rom(const uint8_t *rom, size_t size) {
@@ -68,17 +88,18 @@ void dyna_ra_session_rom(const uint8_t *rom, size_t size) {
 
 void dyna_ra_session_frame(int tracking) {
     const char *notice;
+    char badge[1100];
     if (!s_ra) return;
     if (tracking && dyna_ra_active(s_ra) && !memcmp(g_ram + 0x4c2, "\x55\x48\x59\x6f", 4))
         dyna_ra_invalidate(s_ra, "Cheat code entered: RetroAchievements stopped for this session.");
     dyna_ra_pump(s_ra, tracking);
-    while ((notice = dyna_ra_take_notice(s_ra)) != NULL) {
+    while ((notice = dyna_ra_take_notice(s_ra, badge, sizeof badge)) != NULL) {
         char title[256];
         const char *nl = strchr(notice, '\n');
         size_t len = nl ? (size_t)(nl - notice) : strlen(notice);
         if (len >= sizeof title) len = sizeof title - 1;
         memcpy(title, notice, len); title[len] = 0;
-        dyna_achievement_ui_notify("RETROACHIEVEMENTS", title, nl ? nl + 1 : "");
+        dyna_achievement_ui_notify("RETROACHIEVEMENTS", title, nl ? nl + 1 : "", badge);
     }
 }
 

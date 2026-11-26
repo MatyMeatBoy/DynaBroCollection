@@ -52,7 +52,60 @@ submit=1
   `rc_client_reset` runs when a save is loaded.
 - **Notices:** they use the local achievement toast (`dyna_achievement_ui_notify`).
 
+## Offline first
+
+The first time a set is fetched, it is cached in `ra-cache/` in the profile
+(`achievementsets-<hash>.json`, `startsession-<game>.json`, `badges/*.png`).
+`tools/ra_card_link.py` can also fill this cache from a PC.
+
+With no network:
+
+- The session signs in from the saved token and loads the cached set.
+- Unlocks pop at once. They are recorded in `retroachievements_unlocked.txt`,
+  so they stay unlocked and never pop twice.
+- They also wait in `retroachievements_pending.txt` until the server accepts
+  them, with their real age.
+
+The startsession reply that rc_client sees is always the server's unlocks
+(live or cached) plus this device's own. `DYNA_RA_OFFLINE=1` simulates no
+network for tests.
+
+## Transport
+
+- **Windows:** WinHTTP.
+- **Linux:** OpenSSL (`libssl.so.3`, else `1.1`), opened at run time
+  (`games/dyna_ra_https_linux.inc`, from ReKHCoM). Certificates are always
+  verified against `assets/ra/cacert.pem` or the system bundle. Without
+  OpenSSL it stays offline.
+- **Hosts:** requests go only to retroachievements.org hosts.
+
+## Handheld card (GA36 / R36S)
+
+Run `python tools/ra_card_link.py F:/` (or the SD's
+`Vincular-RetroAchievements-Dyna.bat`) on a PC with internet. The account
+comes from, in order:
+
+1. `ports/dynabrocollection/retroachievements_cuenta.txt` (`usuario=` /
+   `contrasena=`). The password is removed after use.
+2. The token already on the card.
+3. ReKHCoM's linked account on the same card.
+
+The tool then:
+
+- caches both sets, your unlocks and every badge;
+- sends the unlocks the console queued.
+
+## Validation
+
+- **Byte order:** the DB1 "Normal NN" triggers read the 16-bit value at RA
+  `0x30` in 44510..48876. The reference route asserts `$FF0030 = $B3A6`
+  (46022) at stage 1. That value is in range only with the `a ^ 1` swap.
+- **Sets:** both sets load by hash with a real account: Dyna Brothers (game
+  5362, 77 achievements) and Dyna Brothers 2 Special.
+- **"Warning: Unknown Emulator":** RetroAchievements adds this achievement
+  for clients it does not recognize (it blocks hardcore, not softcore).
+
 ## Not validated yet
 
-- That each official set triggers correctly with this memory layout.
-- Linux, Android and handheld transports.
+- An official trigger firing during real play.
+- Android transport (offline only).

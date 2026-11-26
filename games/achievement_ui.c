@@ -14,7 +14,7 @@
 #include "../upstream/recomp-ui/src/third_party/stb_image.h"
 
 typedef struct {uint32_t *p;int w,h,stride;} Canvas;
-typedef struct {char path[256];unsigned char *rgba;int w,h;} Badge;
+typedef struct {char path[1100];unsigned char *rgba;int w,h;} Badge;
 static Badge badges[8];
 static unsigned next_badge;
 static char root[1024];
@@ -23,7 +23,7 @@ static size_t selected,first;
 static uint64_t toast_start;
 static uint32_t toast_id;
 /* Text toasts (RetroAchievements): a small queue behind the local toast. */
-typedef struct {char heading[32],title[128],detail[192];} Note;
+typedef struct {char heading[32],title[128],detail[192],badge[1100];} Note;
 static Note notes[4];
 static unsigned note_head,note_count;
 static uint64_t note_start;
@@ -91,19 +91,25 @@ static void wrapped(Canvas *c,int x,int y,int width,const char *s,int rows,uint3
     }
 }
 static void free_badges(void){for(unsigned i=0;i<8;++i){stbi_image_free(badges[i].rgba);memset(&badges[i],0,sizeof badges[i]);}next_badge=0;}
-static Badge *badge(const char *relative){
-    if(!root[0]||!relative||!*relative||relative[0]=='/'||relative[0]=='\\'||strchr(relative,':')||strstr(relative,"..")||strlen(relative)>=256)return NULL;
-    for(unsigned i=0;i<8;++i)if(!strcmp(badges[i].path,relative))return &badges[i];
+static Badge *badge_file(const char *key,const char *filename){
+    for(unsigned i=0;i<8;++i)if(badges[i].path[0]&&!strcmp(badges[i].path,key))return &badges[i];
     Badge *b=&badges[next_badge++%8];stbi_image_free(b->rgba);memset(b,0,sizeof *b);
-    snprintf(b->path,sizeof b->path,"%s",relative);char filename[1300];
-    if(snprintf(filename,sizeof filename,"%s/%s",root,relative)>=(int)sizeof filename)return b;
+    snprintf(b->path,sizeof b->path,"%s",key);
     int channels=0;
-    if(stbi_info(filename,&b->w,&b->h,&channels)&&b->w>0&&b->h>0&&b->w<=256&&b->h<=256)
+    if(filename&&stbi_info(filename,&b->w,&b->h,&channels)&&b->w>0&&b->h>0&&b->w<=256&&b->h<=256)
         b->rgba=stbi_load(filename,&b->w,&b->h,&channels,4);
     return b;
 }
-static void draw_badge(Canvas *c,int x,int y,int size,const DynaAchievementItem *item,int unlocked){
-    Badge *b=badge(unlocked?item->badge_file_unlocked:item->badge_file_locked);
+/* Local catalog badges: a relative path below assets/achievements only. */
+static Badge *badge(const char *relative){
+    if(!root[0]||!relative||!*relative||relative[0]=='/'||relative[0]=='\\'||strchr(relative,':')||strstr(relative,"..")||strlen(relative)>=256)return NULL;
+    char filename[1300];
+    if(snprintf(filename,sizeof filename,"%s/%s",root,relative)>=(int)sizeof filename)return NULL;
+    return badge_file(relative,filename);
+}
+/* RetroAchievements badges: the cached PNG the client names. */
+static Badge *badge_path(const char *path){return path&&*path&&strlen(path)<sizeof badges[0].path?badge_file(path,path):NULL;}
+static void draw_image(Canvas *c,int x,int y,int size,Badge *b,int unlocked){
     bubble(c,x-2,y-2,size+4,size+4,unlocked?GOLD:0xff304b62u);
     if(!b||!b->rgba){text(c,x+(size-6)/2,y+(size-7)/2,6,unlocked?"*":"?",unlocked?GOLD:MUTED);return;}
     for(int j=0;j<size;++j)for(int i=0;i<size;++i){
@@ -114,9 +120,39 @@ static void draw_badge(Canvas *c,int x,int y,int size,const DynaAchievementItem 
         pixel(c,dx,dy,0xff000000u|(r<<16)|(g<<8)|bb);
     }
 }
+static void draw_badge(Canvas *c,int x,int y,int size,const DynaAchievementItem *item,int unlocked){
+    draw_image(c,x,y,size,badge(unlocked?item->badge_file_unlocked:item->badge_file_locked),unlocked);
+}
 static const DynaAchievementItem *find_id(uint32_t id){
     for(size_t i=0;i<dyna_achievements_count();++i){const DynaAchievementItem *p=dyna_achievements_item(i);if(p&&p->id==id)return p;}return NULL;
 }
+
+/* External list (RetroAchievements) shown after the local goals. */
+static const char *ext_name;
+static unsigned (*ext_count)(void);
+static int (*ext_item)(unsigned index,DynaExternalAchievement *out);
+void dyna_achievement_ui_set_external(const char *name,unsigned (*count)(void),
+                                      int (*item)(unsigned index,DynaExternalAchievement *out)){
+    ext_name=name;ext_count=count;ext_item=item;
+}
+typedef struct {const char *title,*description;unsigned points;int unlocked,qualified,external;Badge *badge;} Row;
+static size_t local_rows(void){return dyna_achievements_count();}
+static size_t total_rows(void){return local_rows()+(ext_count?ext_count():0);}
+static DynaExternalAchievement ext_row;
+static int row_get(size_t index,Row *r){
+    memset(r,0,sizeof *r);
+    size_t local=local_rows();
+    if(index<local){
+        const DynaAchievementItem *item=dyna_achievements_item(index);if(!item)return 0;
+        r->title=item->title;r->description=item->description;r->points=item->points;
+        r->unlocked=item->unlocked_at!=0;r->qualified=item->qualified;
+        r->badge=badge(r->unlocked?item->badge_file_unlocked:item->badge_file_locked);return 1;
+    }
+    if(!ext_item||!ext_item((unsigned)(index-local),&ext_row))return 0;
+    r->title=ext_row.title;r->description=ext_row.description;r->points=ext_row.points;
+    r->unlocked=ext_row.unlocked;r->qualified=1;r->external=1;r->badge=badge_path(ext_row.badge_path);return 1;
+}
+
 static void poll_toast(void){
     if(opened)return;
     if(toast_id&&SDL_GetTicks64()-toast_start>=5000)toast_id=0;
@@ -126,16 +162,17 @@ static void poll_toast(void){
         else if(SDL_GetTicks64()-note_start>=5000){note_head=(note_head+1)%4;--note_count;note_start=note_count?SDL_GetTicks64():0;}
     }
 }
-void dyna_achievement_ui_notify(const char *heading,const char *title,const char *detail){
+void dyna_achievement_ui_notify(const char *heading,const char *title,const char *detail,const char *badge_file_path){
     if(note_count==4){note_head=(note_head+1)%4;--note_count;note_start=0;}
     unsigned slot=(note_head+note_count++)%4;
     snprintf(notes[slot].heading,sizeof notes[slot].heading,"%s",heading?heading:"");
     snprintf(notes[slot].title,sizeof notes[slot].title,"%s",title?title:"");
     snprintf(notes[slot].detail,sizeof notes[slot].detail,"%s",detail?detail:"");
+    snprintf(notes[slot].badge,sizeof notes[slot].badge,"%s",badge_file_path?badge_file_path:"");
 }
 void dyna_achievement_ui_reset(void){DynaAchievementUnlock discarded;while(dyna_achievements_pop_unlock(&discarded)){}note_head=note_count=0;note_start=0;opened=0;selected=first=0;toast_id=0;toast_start=0;free_badges();}
 void dyna_achievement_ui_init(const char *assets_root){dyna_achievement_ui_reset();if(snprintf(root,sizeof root,"%s",assets_root?assets_root:"")>=(int)sizeof root)root[0]=0;}
-void dyna_achievement_ui_open(void){opened=1;size_t n=dyna_achievements_count();if(selected>=n)selected=0;}
+void dyna_achievement_ui_open(void){opened=1;size_t n=total_rows();if(selected>=n)selected=0;}
 int dyna_achievement_ui_is_open(void){return opened;}
 int dyna_achievement_ui_active(void){poll_toast();return opened||toast_id!=0||note_count!=0;}
 void dyna_achievement_ui_input(int semantic,int down,int repeat){
@@ -143,7 +180,7 @@ void dyna_achievement_ui_input(int semantic,int down,int repeat){
     if(semantic==0&&!repeat){opened=!opened;return;}
     if(!opened)return;
     if(semantic==1&&!repeat){opened=0;return;}
-    size_t n=dyna_achievements_count();if(!n){selected=first=0;return;}
+    size_t n=total_rows();if(!n){selected=first=0;return;}
     if(selected>=n)selected=n-1;
     if(semantic==2&&selected) --selected;
     if(semantic==3&&selected+1<n) ++selected;
@@ -155,15 +192,16 @@ void dyna_achievement_ui_render(uint32_t *pixels,int w,int h,int pitch_bytes){
     poll_toast();Canvas c={pixels,w,h,pitch_bytes/4};
     if(!opened){
         const DynaAchievementItem *item=toast_id?find_id(toast_id):NULL;
+        int width=w-16;if(width>312)width=312;int x=(w-width)/2;
         if(!item){
             if(toast_id||!note_count)return;
             const Note *n=&notes[note_head];
-            int width=w-16;if(width>312)width=312;int x=(w-width)/2;
             bubble(&c,x,8,width,54,0xff304b62u);bubble(&c,x+1,9,width-2,52,0xff122130u);
-            text(&c,x+10,15,width-20,n->heading,GOLD);text(&c,x+10,27,width-20,n->title,INK);
-            wrapped(&c,x+10,39,width-20,n->detail,2,MUTED);return;
+            int tx=x+10;
+            if(n->badge[0]){draw_image(&c,x+9,19,30,badge_path(n->badge),1);tx=x+48;}
+            text(&c,tx,15,x+width-tx-10,n->heading,GOLD);text(&c,tx,27,x+width-tx-10,n->title,INK);
+            wrapped(&c,tx,39,x+width-tx-10,n->detail,2,MUTED);return;
         }
-        int width=w-16;if(width>312)width=312;int x=(w-width)/2;
         bubble(&c,x,8,width,54,0xff304b62u);bubble(&c,x+1,9,width-2,52,0xff122130u);
         draw_badge(&c,x+9,19,30,item,1);text(&c,x+48,17,width-58,"ACHIEVEMENT UNLOCKED",GOLD);
         wrapped(&c,x+48,30,width-58,item->title,2,INK);return;
@@ -172,24 +210,32 @@ void dyna_achievement_ui_render(uint32_t *pixels,int w,int h,int pitch_bytes){
     for(int y=0;y<h;++y)for(int x=0;x<w;++x){uint32_t p=pixels[y*c.stride+x];pixels[y*c.stride+x]=(p&0xff000000u)|((p&0x00fefefeu)>>1);}
     int width=w-16;if(width>600)width=600;int x=(w-width)/2,top=8,bottom=h-8;
     bubble(&c,x,top,width,bottom-top,0xff304b62u);bubble(&c,x+1,top+1,width-2,bottom-top-2,0xff09111bu);
-    size_t n=dyna_achievements_count(),unlocked=0;unsigned points=0,total=0;
-    for(size_t i=0;i<n;++i){const DynaAchievementItem *item=dyna_achievements_item(i);if(item){total+=item->points;if(item->unlocked_at){++unlocked;points+=item->points;}}}
-    char summary[100];snprintf(summary,sizeof summary,"%zu/%zu UNLOCKED  %u/%u POINTS",unlocked,n,points,total);
+    size_t n=total_rows(),local=local_rows(),unlocked=0,ext_unlocked=0;unsigned points=0,total=0;
+    Row row;
+    for(size_t i=0;i<n;++i)if(row_get(i,&row)){
+        if(row.external){ext_unlocked+=row.unlocked!=0;continue;}
+        total+=row.points;if(row.unlocked){++unlocked;points+=row.points;}
+    }
+    char summary[160];
+    if(n>local)snprintf(summary,sizeof summary,"LOCAL %zu/%zu  %u/%u PTS   %s %zu/%zu",unlocked,local,points,total,
+                        ext_name?ext_name:"OTHER",ext_unlocked,n-local);
+    else snprintf(summary,sizeof summary,"%zu/%zu UNLOCKED  %u/%u POINTS",unlocked,n,points,total);
     text(&c,x+12,top+11,width-24,"ACHIEVEMENTS",BLUE);text(&c,x+12,top+24,width-24,summary,MUTED);
     if(!n){text(&c,x+12,top+49,width-24,"NO ACHIEVEMENTS AVAILABLE",MUTED);return;}
     if(selected>=n)selected=n-1;
     int row_h=36,list_y=top+42,rows=(h-112)/row_h;if(rows<1)rows=1;
     if(first>selected)first=selected;if(selected>=first+(size_t)rows)first=selected-(size_t)rows+1;
     for(int r=0;r<rows&&first+(size_t)r<n;++r){
-        size_t index=first+(size_t)r;const DynaAchievementItem *item=dyna_achievements_item(index);if(!item)continue;
+        size_t index=first+(size_t)r;if(!row_get(index,&row))continue;
         int y=list_y+r*row_h;if(index==selected)bubble(&c,x+6,y-2,width-12,34,0xff17334au);
-        draw_badge(&c,x+13,y+2,24,item,item->unlocked_at!=0);
-        text(&c,x+47,y+2,width-60,item->title,item->unlocked_at?INK:MUTED);
-        char status[100];snprintf(status,sizeof status,"%s  %u PTS",item->unlocked_at?"UNLOCKED":item->qualified?"LOCKED":"LOCKED / NOT YET TRACKED",item->points);
-        text(&c,x+47,y+15,width-60,status,item->unlocked_at?GOLD:MUTED);
+        draw_image(&c,x+13,y+2,24,row.badge,row.unlocked);
+        text(&c,x+47,y+2,width-60,row.title,row.unlocked?INK:MUTED);
+        char status[120];
+        snprintf(status,sizeof status,"%s%s%s  %u PTS",row.external&&ext_name?ext_name:"",row.external?"  ":"",
+                 row.unlocked?"UNLOCKED":row.qualified?"LOCKED":"LOCKED / NOT YET TRACKED",row.points);
+        text(&c,x+47,y+15,width-60,status,row.unlocked?GOLD:MUTED);
     }
-    const DynaAchievementItem *item=dyna_achievements_item(selected);
-    if(item)wrapped(&c,x+12,bottom-49,width-24,item->description,3,INK);
+    if(row_get(selected,&row))wrapped(&c,x+12,bottom-49,width-24,row.description,3,INK);
     snprintf(summary,sizeof summary,"UP/DOWN SELECT  LEFT/RIGHT PAGE  BACK CLOSE");
     text(&c,x+12,bottom-13,width-24,summary,BLUE);
     if(n>(size_t)rows){int track=rows*row_h-4,bar=track*rows/(int)n;if(bar<4)bar=4;int y=list_y+(track-bar)*(int)first/(int)(n-rows);rect(&c,x+width-6,list_y,2,track,0xff304b62u);rect(&c,x+width-6,y,2,bar,BLUE);}
