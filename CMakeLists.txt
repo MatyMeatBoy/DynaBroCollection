@@ -242,6 +242,8 @@ if(DYNA_RETROACHIEVEMENTS)
     target_link_libraries(dyna_rcheevos PRIVATE SDL2::SDL2)
     if(WIN32)
         target_link_libraries(dyna_rcheevos PUBLIC winhttp crypt32)
+    elseif(NOT ANDROID)
+        target_link_libraries(dyna_rcheevos PUBLIC ${CMAKE_DL_LIBS})   # OpenSSL at run time
     endif()
 endif()
 set_target_properties(rl_achievements PROPERTIES POSITION_INDEPENDENT_CODE ON)
