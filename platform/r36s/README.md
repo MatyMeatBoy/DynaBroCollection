@@ -6,7 +6,7 @@ Tercera compilación de prueba para R36S con Linux AArch64. El port usa la ABI d
 
 1. Extrae el contenido del ZIP directamente en la carpeta `ports` que tu EmulationStation ya usa. Los dos scripts deben quedar junto a la carpeta `dynabrocollection`.
 2. Pon tus dumps japoneses compatibles en `dynabrocollection/roms/` con los nombres `db1.md` para Dyna Brothers y `db2.md` para Dyna Brothers 2 Special. Puedes instalar uno solo. No renombres un ZIP como `.md`.
-3. Refresca la lista de juegos y abre el título desde **Ports**. Pulsa **Start + Select** para salir al frontend.
+3. Refresca la lista de juegos y abre el título desde **Ports**. Pulsa **Start + Select** para salir al frontend. **Mantén Select 2 segundos** para abrir Extras: selección de niveles, guía y logros (locales y RetroAchievements).
 
 Los guardados, el progreso de DB1 y la configuración están en `dynabrocollection/user/`. Allí queda también el último registro de cada juego. Para cambiar el idioma a japonés, guarda `english=0` en `user/dynabrothers-language.ini` y reinicia el juego. El port arranca a pantalla completa con la proporción base del juego. Los menús de escritorio que requieren OpenGL se omiten. El menú Extras propio de DB1 continúa disponible desde su título.
 

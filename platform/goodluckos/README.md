@@ -35,7 +35,7 @@ The JD9366 driver declares a 30 MHz pixel clock and 1040×518 total timing, whic
 
 ## Unattended diagnostic matrix
 
-`--device-diag-total` adds **Ports > Dyna diagnostico total**. One launch runs the plan in `ports/dynabrocollection/diag.cases` without button presses, on charger, for at most `budget_s` seconds (3540 by default) and returns to Puppy. START+SELECT stops it. Results land in `ports/dynabrocollection/debug/device/total-NNN/` and are synced after every leg: `SUMMARY.txt` (also copied to `debug/device/DIAG-SUMMARY.txt`), `results.tsv`, `plan.tsv`, `meta.txt` and one folder per leg.
+`--device-diag-total` adds **Ports > Dyna diagnostico total**. One launch runs the plan in `ports/dynabrocollection/diag.cases` without button presses, on charger, for at most `budget_s` seconds (3540 by default) and returns to Puppy. START+SELECT stops it. In the game, START+SELECT quits; holding SELECT for 2 seconds opens Extras (level selection, game guide, achievements). Results land in `ports/dynabrocollection/debug/device/total-NNN/` and are synced after every leg: `SUMMARY.txt` (also copied to `debug/device/DIAG-SUMMARY.txt`), `results.tsv`, `plan.tsv`, `meta.txt` and one folder per leg.
 
 Drop-in binaries live beside the game: `DynaBrothers{1,2}Base` (the shipped `AOT` binary when absent), `DynaBrothers{1,2}Candidate` and `DynaBrothers{1,2}PGO`. Absent ones are recorded as `skipped_absent`. Toggles are `opt` lines of `diag.cases`; the file header documents the format.
 

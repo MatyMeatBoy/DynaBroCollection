@@ -3,7 +3,9 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <stdio.h>
-static int launches;
+static int launches,achievements_opened;
+/* The Extras ACHIEVEMENTS entry hands over to the achievement list. */
+void dyna_achievement_ui_open(void){achievements_opened++;}
 static unsigned displayed_game;
 static size_t count(void *u,unsigned g){(void)u;assert(g==1||g==2);return 40;}
 static int item(void *u,unsigned g,size_t i,DynaExtrasLevel *out){(void)u;(void)g;if(i>=40)return 0;out->title="VERIFIED STAGE";out->detail="Provider supplied description";out->available=i==1;return 1;}
@@ -82,5 +84,8 @@ int main(void){
   key(1);assert(dyna_extras_ui_state().screen==2);key(1);assert(dyna_extras_ui_state().screen==0);key(1);assert(!dyna_extras_ui_is_open());
  }
  dyna_extras_ui_open();dyna_extras_ui_input(0,1,1);assert(dyna_extras_ui_is_open());dyna_extras_ui_input(0,0,0);assert(dyna_extras_ui_is_open());key(0);assert(!dyna_extras_ui_is_open());
+ /* Third entry: ACHIEVEMENTS closes Extras and opens the achievement list. */
+ dyna_extras_ui_reset();dyna_extras_ui_open();key(3);key(3);key(3);assert(dyna_extras_ui_state().selected==2);
+ key(6);assert(!dyna_extras_ui_is_open()&&achievements_opened==1);
  dyna_extras_ui_reset();return 0;
 }

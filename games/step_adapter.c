@@ -747,7 +747,13 @@ static uint32_t keyboard_menu_bits(void){
 static int menu_tick(uint32_t mask,int open,uint64_t now,int *blocked) {
  static DynaMenuControls state;
  int action=dyna_menu_controls_tick(&state,mask|keyboard_menu_bits(),open,now);
- *blocked=dyna_menu_controls_blocks(&state,open);return action;
+ *blocked=dyna_menu_controls_blocks(&state,open);
+#if !RECOMP_LAUNCHER
+ /* Handhelds have no settings overlay: holding SELECT opens Extras (level
+  * selection, game guide, achievements) instead. */
+ if(action==DYNA_MENU_TOGGLE && !open){dyna_extras_ui_open();return DYNA_MENU_NONE;}
+#endif
+ return action;
 }
 static int title_active(void){
 #ifdef DYNA_HAS_JP

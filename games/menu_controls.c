@@ -4,14 +4,19 @@
 int dyna_menu_controls_tick(DynaMenuControls *s,uint32_t mask,int open,uint64_t now)
 {
     if(!s)return DYNA_MENU_NONE;
-    const uint32_t chord=GP_OVERLAY_START|GP_OVERLAY_BACK;
     uint32_t pressed=mask&~s->previous;
     int action=DYNA_MENU_NONE;
     if(s->was_open&&!open)s->release_guard=1;
     s->was_open=!!open;
-    if(!(mask&chord))s->chord_latched=0;
+    if(!(mask&GP_OVERLAY_BACK))s->chord_latched=0;
     if(!mask)s->release_guard=0;
-    if((mask&chord)==chord&&!s->chord_latched) {
+    /* Hold SELECT alone for DYNA_MENU_HOLD_MS: one toggle per hold. START+SELECT
+     * stays free (handhelds use it to quit) and a short SELECT press stays a
+     * game button. */
+    if(mask==GP_OVERLAY_BACK) {
+        if(!s->holding){s->holding=1;s->hold_since=now;}
+    } else s->holding=0;
+    if(s->holding&&!s->chord_latched&&now-s->hold_since>=DYNA_MENU_HOLD_MS) {
         s->chord_latched=1;s->release_guard=1;s->direction=0;
         action=DYNA_MENU_TOGGLE;
     } else if(open&&!s->release_guard) {

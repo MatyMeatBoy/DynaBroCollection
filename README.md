@@ -28,7 +28,7 @@ The [R36S build and installation guide](platform/r36s/README.md) covers the Linu
 - **Dyna Brothers 2 Special** keeps its widescreen framing during gameplay and pause. Enhanced mode defaults to a floating HUD. The original HUD remains available.
 - **DB2 presentation** includes a continuous title sky, intact clouds at the right edge, flat green Versus panels, and original proportions for menus and Game Over.
 - **English DB2 text** covers the verified Practice, Sega Channel Special, stage selection, briefing, and results routes. English coverage across both games is still partial.
-- **Launcher and settings** include a centered, scalable cover, cartridge animation, and tabbed settings available in-game through **Start + Select**, including **Return to Title** and **Quit Game**.
+- **Launcher and settings** include a centered, scalable cover, cartridge animation, and tabbed settings available in-game by **holding Select for 2 seconds** (Esc on a keyboard), including **Return to Title** and **Quit Game**.
 - **Achievements** include local progress, badge notifications and an in-game list. Both games can also send live unlocks to Recomp Achievements. [Achievement sets, eligibility and setup](docs/recomp-achievements.md)
 
 See the [v0.5.5 release notes](https://github.com/MatyMeatBoy/DynaBroCollection/releases/tag/v0.5.5-beta) for the release scope and the [status board](STATUS.md) for project history.
