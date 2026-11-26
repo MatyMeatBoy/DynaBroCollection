@@ -169,6 +169,7 @@ extern void db1step_at_0028E2(M68kStepContext *);
 
 #include "db1_poll.inc"
 #endif
+#include "db2_poll.inc"
 /* Native chain (DYNA_NATIVE_CHAIN): consecutive cartridge instructions run in
  * one step() call under one fault frame. Each boundary still publishes the
  * registers, compares the live words and charges the same counters; the chain
@@ -203,14 +204,31 @@ static uint8_t chain_stop[CHAIN_LIMIT/16]; /* one bit per instruction word */
 static void chain_stop_at(uint32_t pc){if(pc<CHAIN_LIMIT)chain_stop[pc>>4]|=(uint8_t)(1u<<((pc>>1)&7u));}
 static inline int chain_stops(uint32_t pc){return (chain_stop[pc>>4]>>((pc>>1)&7u))&1;}
 
+/* Cartridge ROM is fixed between entry() (language patch) and the next
+ * entry(). One successful live comparison per PC therefore stays true while
+ * no SRAM mapping overlaps the instruction; that condition is rechecked. */
+static uint8_t chain_valid[CHAIN_LIMIT/16];
+static inline int chain_sram_overlap(uint32_t pc,size_t length)
+{
+    const GenesisBus *mapping=&g_machine.bus;
+    return mapping->sram_present && (mapping->sram_enabled || mapping->sram_always_mapped) &&
+           pc<=mapping->sram_end && pc+length>mapping->sram_base;
+}
 static const M68kStepEntry *chain_match(const M68kStepModule *module,uint32_t pc)
 {
     const M68kStepEntry *entry=dyna_step_find(module,pc);
     if(!entry)return NULL;
-    const uint8_t *live=cartridge_code_span(NULL,pc,(size_t)entry->word_count*2u);
+    size_t length=(size_t)entry->word_count*2u;
+    uint8_t bit=(uint8_t)(1u<<((pc>>1)&7u));
+    int primary=module==&DYNA_STEP_MODULE;
+    if(primary && (chain_valid[pc>>4]&bit) && !chain_sram_overlap(pc,length))return entry;
+    const uint8_t *live=cartridge_code_span(NULL,pc,length);
     if(!live)return NULL;
     for(unsigned n=0;n<entry->word_count;++n)
         if((((unsigned)live[n*2u]<<8)|live[n*2u+1u])!=entry->words[n])return NULL;
+    /* Two modules may describe one PC (DB1 EN/JP); remember only the first
+     * module's proof, which chain_next also tries first. */
+    if(primary)chain_valid[pc>>4]|=bit;
     return entry;
 }
 
@@ -219,8 +237,23 @@ static const M68kStepEntry *chain_next(M68kStepContext *ctx,void *user)
     uint64_t *mark=user;
     copy_registers(&g_cpu,&ctx->state.regs);
     uint32_t pc=g_cpu.PC;
-    if(ctx->state.stopped || (g_cpu.SR&0x8000) || (pc&1u) || pc>=CHAIN_LIMIT ||
-       chain_stops(pc))return NULL;
+    if(ctx->state.stopped || (g_cpu.SR&0x8000) || (pc&1u))return NULL;
+#ifdef DYNA_HAS_OVERLAY
+    if(pc>=0xFF0000u) {
+        /* DB2's decompressed RAM program: compare the live RAM words on every
+         * boundary (RAM may change); anything else returns to retire(). */
+        const M68kStepEntry *entry=dyna_step_find(&db2overlay_module,pc);
+        if(!entry || (pc&0xFFFFu)+(uint32_t)entry->word_count*2u>0x10000u)return NULL;
+        const uint8_t *live=g_ram+(pc&0xFFFFu);
+        for(unsigned n=0;n<entry->word_count;++n)
+            if((((unsigned)live[n*2u]<<8)|live[n*2u+1u])!=entry->words[n])return NULL;
+        uint64_t now=ctx->state.cycles;
+        if(!genesis_native_chain_advance((unsigned)(now-*mark)))return NULL;
+        *mark=now;
+        return entry;
+    }
+#endif
+    if(pc>=CHAIN_LIMIT || chain_stops(pc))return NULL;
     const M68kStepEntry *entry=chain_match(&DYNA_STEP_MODULE,pc);
 #ifdef DYNA_HAS_JP
     if(!entry)entry=chain_match(&db1jp_module,pc);
@@ -261,6 +294,13 @@ static int retire(void *user,unsigned *cycles) {
     }
     if (poll_tails && ctx==&main_cpu && try_poll_tail(ctx,cycles)) return 2;
 #endif
+    if (wait_loop_batches && ctx==&main_cpu) {
+        unsigned retired=try_wait_loop_batch(ctx,cycles);
+        if (retired) return (int)retired;
+    }
+    /* Every PC an observer below acts on is in chain_stop (kept complete by
+     * tests/test_native_chain_hooks.py), so one bit test skips the rest. */
+    if(g_cpu.PC<CHAIN_LIMIT && chain_stops(g_cpu.PC)) {
     dyna_achievement_session_before(g_cpu.PC);
 #ifdef DYNA_HAS_JP
     navigation_observe(g_cpu.PC);
@@ -326,6 +366,7 @@ static int retire(void *user,unsigned *cycles) {
     default:break;
     }
 #endif
+    }
     if(DYNA_ENTRY==0x200u && g_cpu.PC==0x9828u && getenv("DYNA_LZ_TRACE")) {
         uint32_t dst=glue_peek32(g_cpu.A[7]+4u);
         uint32_t src=glue_peek32(g_cpu.A[7]+8u);
@@ -412,9 +453,19 @@ static void entry(void) {
     db1_title_menu_enable(&title_menu,db1_video_enhanced());
 #elif defined(DYNA_HAS_OVERLAY)
     db2_video_reset();
+
     const char *pad_trace=getenv("DYNA_PAD_TRACE");
     pad_trace_remaining=pad_trace&&!strcmp(pad_trace,"1")?32:0;
 #endif
+    { /* DB1 reuses its VDP wait-loop switch; DB2 has its own. */
+#ifdef DYNA_HAS_OVERLAY
+      const char *e=getenv("DYNA_DB2_VDP_POLL_BATCHES");
+#else
+      const char *e=getenv("DYNA_DB1_VDP_POLL_BATCHES");
+#endif
+      wait_loop_batches=e && !strcmp(e,"1") && wait_loops_match_catalog();
+      static int reported;
+      if(getenv("DYNA_POLL_STATS") && !reported){reported=1;atexit(wait_loop_report);} }
     const char *lookup=getenv("DYNA_AOT_LOOKUP");
     cached_lookup=!lookup||strcmp(lookup,"binary");
     dyna_step_cache_clear();
@@ -438,12 +489,14 @@ static void entry(void) {
      * $000A54 and rejects the shared runner's overseas default $80. */
     g_machine.bus.version=0x00;
     m68k_step_init(&main_cpu,&bus,NULL);
+    { extern const volatile uint32_t *dyna_sample_guest_pc; dyna_sample_guest_pc=&main_cpu.state.regs.PC; }
     const char *code_span = getenv("DYNA_AOT_CODE_SPAN");
     if (!code_span || strcmp(code_span, "0"))
         m68k_step_code_span(&main_cpu, cartridge_code_span);
     native_chain=main_cpu.code_span && cached_lookup &&
                  switch_option("DYNA_NATIVE_CHAIN",DYNA_CHAIN_DEFAULT);
     memset(chain_stop,0,sizeof chain_stop);
+    memset(chain_valid,0,sizeof chain_valid);
     for(size_t n=0;n<sizeof observed_pcs/sizeof observed_pcs[0];++n)chain_stop_at(observed_pcs[n]);
 #ifdef DYNA_HAS_JP
     /* Enabled wait-loop paths are taken from retire(), so stop at their heads. */
@@ -451,10 +504,13 @@ static void entry(void) {
     if(vdp_poll_batches)chain_stop_at(vdp_poll_read.pc);
     if(poll_tails){chain_stop_at(ram_poll_test.pc);chain_stop_at(vdp_poll_test.pc);}
 #endif
+    if(wait_loop_batches)for(unsigned i=0;i<WAIT_LOOPS;++i)chain_stop_at(wait_loops[i].read_pc);
     fprintf(stderr,"[68k] native_chain=%d poll_tails=%d ram_poll_batches=%d vdp_poll_batches=%d\n",
             native_chain,
 #ifdef DYNA_HAS_JP
             poll_tails,ram_poll_batches,vdp_poll_batches);
+#elif defined(DYNA_HAS_OVERLAY)
+            0,0,wait_loop_batches);
 #else
             0,0,0);
 #endif

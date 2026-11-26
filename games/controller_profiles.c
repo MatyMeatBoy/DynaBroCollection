@@ -17,16 +17,24 @@ static const char *labels[]={"Automatic","Custom SDL bindings","M30 Bluetooth / 
 
 /* Run before settings are loaded: saved source and custom bindings take precedence. */
 void dyna_controller_defaults(void) {
-    const int buttons[GB_COUNT]={-1,-1,-1,-1,SDL_CONTROLLER_BUTTON_A,SDL_CONTROLLER_BUTTON_B,-1,SDL_CONTROLLER_BUTTON_START,SDL_CONTROLLER_BUTTON_X,SDL_CONTROLLER_BUTTON_Y,SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,SDL_CONTROLLER_BUTTON_BACK};
+    /* Original Genesis layout by position: A left, B bottom, C right, X top,
+     * Y on L1, Z on R1. SDL names are positional on Xbox/PlayStation pads
+     * (left X, bottom A, right B, top Y). The GA36-MB firmware mapping names
+     * its buttons by printed label instead (a:right b:bottom x:top y:left). */
+#if defined(DYNA_R36S)
+    const int buttons[GB_COUNT]={-1,-1,-1,-1,SDL_CONTROLLER_BUTTON_Y,SDL_CONTROLLER_BUTTON_B,SDL_CONTROLLER_BUTTON_A,SDL_CONTROLLER_BUTTON_START,SDL_CONTROLLER_BUTTON_X,SDL_CONTROLLER_BUTTON_LEFTSHOULDER,SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,SDL_CONTROLLER_BUTTON_BACK};
+#else
+    const int buttons[GB_COUNT]={-1,-1,-1,-1,SDL_CONTROLLER_BUTTON_X,SDL_CONTROLLER_BUTTON_A,SDL_CONTROLLER_BUTTON_B,SDL_CONTROLLER_BUTTON_START,SDL_CONTROLLER_BUTTON_Y,SDL_CONTROLLER_BUTTON_LEFTSHOULDER,SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,SDL_CONTROLLER_BUTTON_BACK};
+#endif
     for(unsigned p=0;p<INPUT_MAX_PLAYERS;++p) {
         PlayerInput *pi=&g_input_map.p[p];pi->pad_type=PAD_6BUTTON;pi->deadzone_pct=25;
         for(int b=0;b<GB_COUNT;++b) {
             pi->pad[b].kind=GP_BIND_BUTTON;pi->pad[b].code=buttons[b];pi->pad[b].axis_dir=0;
         }
-        const GenesisButton directions[]={GB_UP,GB_DOWN,GB_LEFT,GB_RIGHT,GB_C};
-        const int axes[]={SDL_CONTROLLER_AXIS_LEFTY,SDL_CONTROLLER_AXIS_LEFTY,SDL_CONTROLLER_AXIS_LEFTX,SDL_CONTROLLER_AXIS_LEFTX,SDL_CONTROLLER_AXIS_TRIGGERRIGHT};
-        const int signs[]={-1,1,-1,1,1};
-        for(unsigned b=0;b<5;++b) {
+        const GenesisButton directions[]={GB_UP,GB_DOWN,GB_LEFT,GB_RIGHT};
+        const int axes[]={SDL_CONTROLLER_AXIS_LEFTY,SDL_CONTROLLER_AXIS_LEFTY,SDL_CONTROLLER_AXIS_LEFTX,SDL_CONTROLLER_AXIS_LEFTX};
+        const int signs[]={-1,1,-1,1};
+        for(unsigned b=0;b<4;++b) {
             GamepadBind *bind=&pi->pad[directions[b]];bind->kind=GP_BIND_AXIS;bind->code=axes[b];bind->axis_dir=signs[b];
         }
     }

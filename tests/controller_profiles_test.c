@@ -28,16 +28,17 @@ static void xbox_startup_and_hotplug(const char *settings) {
     SDL_JoystickSetVirtualButton(stick,7,1);SDL_JoystickSetVirtualButton(stick,6,1);SDL_JoystickUpdate();drain();
     assert((gamepad_menu_mask()&(GP_OVERLAY_START|GP_OVERLAY_BACK))==(GP_OVERLAY_START|GP_OVERLAY_BACK));
     SDL_JoystickSetVirtualButton(stick,7,0);SDL_JoystickSetVirtualButton(stick,6,0);SDL_JoystickUpdate();drain();
-    const int raw[]={0,1,2,3,5,7,6};
-    const GenesisButton logical[]={GB_A,GB_B,GB_X,GB_Y,GB_Z,GB_START,GB_MODE};
-    for(unsigned n=0;n<7;++n) {
+    /* Positional Genesis layout: west A, south B, east C, north X, LB Y, RB Z. */
+    const int raw[]={2,0,1,3,4,5,7,6};
+    const GenesisButton logical[]={GB_A,GB_B,GB_C,GB_X,GB_Y,GB_Z,GB_START,GB_MODE};
+    for(unsigned n=0;n<8;++n) {
         SDL_JoystickSetVirtualButton(stick,raw[n],1);SDL_JoystickUpdate();drain();
         assert(input_current_mask(0)==input_button_bit(logical[n]));assert(!input_current_mask(1));
         SDL_JoystickSetVirtualButton(stick,raw[n],0);SDL_JoystickUpdate();drain();
     }
-    const int axes[]={0,0,1,1,5},values[]={-20000,20000,-20000,20000,32767};
-    const GenesisButton directions[]={GB_LEFT,GB_RIGHT,GB_UP,GB_DOWN,GB_C};
-    for(unsigned n=0;n<5;++n) {
+    const int axes[]={0,0,1,1},values[]={-20000,20000,-20000,20000};
+    const GenesisButton directions[]={GB_LEFT,GB_RIGHT,GB_UP,GB_DOWN};
+    for(unsigned n=0;n<4;++n) {
         SDL_JoystickSetVirtualAxis(stick,axes[n],values[n]);SDL_JoystickUpdate();drain();
         assert(input_current_mask(0)==input_button_bit(directions[n]));
         if(n<4) {
@@ -70,6 +71,7 @@ static void xbox_startup_and_hotplug(const char *settings) {
     SDL_JoystickSetVirtualHat(stick,0,SDL_HAT_CENTERED);SDL_JoystickUpdate();drain();
     assert(dyna_controller_set("controls.p1_profile",DYNA_PAD_AUTO));
     /* A custom table and explicit source remain authoritative in AUTO. */
+    g_input_map.p[0].pad[GB_Y].code=-1; /* LB is Genesis Y by default */
     g_input_map.p[0].pad[GB_A].code=SDL_CONTROLLER_BUTTON_LEFTSHOULDER;
     SDL_JoystickSetVirtualButton(stick,4,1);SDL_JoystickUpdate();drain();
     assert(input_current_mask(0)==input_button_bit(GB_A));
@@ -113,7 +115,7 @@ int main(int argc,char **argv) {
     SDL_JoystickSetVirtualButton(stick,3,0);g_input_map.p[0].pad_type=PAD_6BUTTON;
     int generic_index;SDL_Joystick *generic=attach("Unmapped test DirectInput pad",0x1209,0x7001,&generic_index);drain();
     assert(gamepad_player_connected(1));
-    SDL_JoystickSetVirtualButton(generic,0,1);SDL_JoystickUpdate();drain();
+    SDL_JoystickSetVirtualButton(generic,2,1);SDL_JoystickUpdate();drain(); /* west = Genesis A */
     assert(gamepad_player_mask(1)==input_button_bit(GB_A));assert(!gamepad_player_mask(0));
     SDL_JoystickDetachVirtual(index);drain();assert(!gamepad_player_connected(0));assert(gamepad_player_connected(1));
     /* Attach another six-face layout into P1 without changing P2's mapping. */
@@ -124,7 +126,7 @@ int main(int argc,char **argv) {
     assert(gamepad_player_mask(1)==input_button_bit(GB_A));
     assert(dyna_controller_set("controls.p1_profile",DYNA_PAD_M30_MINI));
     assert(!dyna_controller_set("controls.p1_profile",99));
-    SDL_JoystickSetVirtualButton(generic,0,0);
+    SDL_JoystickSetVirtualButton(generic,2,0);
     SDL_JoystickSetVirtualAxis(generic,5,-32768);SDL_JoystickUpdate();drain();
     assert(dyna_controller_set("controls.p2_profile",DYNA_PAD_M30_XINPUT));
     const int xbox_raw[]={0,1,2,3,5,7,6};

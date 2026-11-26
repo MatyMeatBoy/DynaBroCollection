@@ -32,6 +32,36 @@ if [ ! -r "$rom" ]; then
     exit 5
 fi
 
+# Normal menu launches use the RC switches below (DB1 also the grouped wait loops). Diagnostics set a
+# profile directory or a binary name and keep full control of these switches.
+# Set any of them to 0 to turn it off.
+if [ -z "${DYNA_R36S_PROFILE_DIR:-}" ] && [ -z "${DYNA_GOODLUCKOS_BINARY:-}" ]; then
+    if [ "$game" = 1 ]; then
+        export DYNA_DB1_POLL_TAILS="${DYNA_DB1_POLL_TAILS:-1}"
+        export DYNA_DB1_RAM_POLL_BATCHES="${DYNA_DB1_RAM_POLL_BATCHES:-1}"
+        export DYNA_DB1_VDP_POLL_BATCHES="${DYNA_DB1_VDP_POLL_BATCHES:-1}"
+    fi
+    # Keep per-180-frame timing in RAM and print it at exit, so every normal
+    # play session leaves FPS/phase evidence in db<game>-last-run.log.
+    export GENESIS_HOST_TIMING_DUMP="${GENESIS_HOST_TIMING_DUMP:-1}"
+    # RC 2026-11-26b. Each switch produced identical state, audio, image and
+    # generated-WAV hashes in the ARMv7 VM on both reference routes. Set any
+    # of them to 0 to turn it off.
+    export DYNA_NATIVE_CHAIN="${DYNA_NATIVE_CHAIN:-1}"
+    export GENESIS_VDP_FAST_PLANES="${GENESIS_VDP_FAST_PLANES:-1}"
+    export GENESIS_VDP_FAST_SPRITES="${GENESIS_VDP_FAST_SPRITES:-1}"
+    export GENESIS_VDP_FAST_EXPAND="${GENESIS_VDP_FAST_EXPAND:-1}"
+    export GENESIS_AUDIO_ASYNC="${GENESIS_AUDIO_ASYNC:-1}"
+    export DYNA_TITLE_ART_THREADS="${DYNA_TITLE_ART_THREADS:-1}"
+    export DYNA_DB2_VDP_POLL_BATCHES="${DYNA_DB2_VDP_POLL_BATCHES:-1}"
+    # The feedback replay hashes the whole machine every frame; off on the
+    # handheld (GENESIS_REPLAY_RECORD=1 restores it for bug reports).
+    export GENESIS_REPLAY_RECORD="${GENESIS_REPLAY_RECORD:-0}"
+    # The GA36 panel (one ~55 Hz mode) blocks every present until its next
+    # refresh; skip presenting late frames so the game keeps 59.92 Hz.
+    export GENESIS_PRESENT_DROP="${GENESIS_PRESENT_DROP:-1}"
+fi
+
 # Keep the firmware's gamepad mapping even when appd skips login profiles.
 if [ -z "${SDL_GAMECONTROLLERCONFIG:-}" ] && [ -r /etc/profile.d/sdl_controller.sh ]; then
     . /etc/profile.d/sdl_controller.sh

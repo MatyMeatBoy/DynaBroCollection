@@ -30,17 +30,19 @@
 # Plan lines run in file order: the most valuable come first. A leg that does
 # not fit in the remaining budget is recorded as skipped and the run goes on.
 
-set budget_s 3540
+# RC 2026-11-26b plan: about 9 minutes, no battery gate (the gauge reports 5%).
+set budget_s 600
+set cooldown_s 3
+set cool_max_s 10
+set est_ms 18
+set min_battery 0
 
 variant base DynaBrothers{g}Base DynaBrothers{g}AOT
-variant cand DynaBrothers{g}Candidate DynaBrothers{g}Qualification
-variant pgo  DynaBrothers{g}PGO
+variant cand DynaBrothers{g}AOT
+variant prev DynaBrothers{g}Prev
 
-# DB1: cold boot, title, menus and the Normal 1 battle from frame 5220.
 tape b1 1 db1-normal1.input 6120 600
-# DB1: boot, title and menus only.
 tape m1 1 db1-normal1.input 3600 600
-# DB2: boot, title, password menus and the real player battle of Normal 2.
 tape b2 2 db2-normal2.input 9600 600
 
 section b1 boot 180 2159
@@ -53,34 +55,23 @@ section b2 menu 1980 7199
 section b2 load 7200 8819
 section b2 battle 8820 9599
 
-# ---- toggles. Newest and most important first. Integrator: append here. ----
-opt poll_tails  1 DYNA_DB1_POLL_TAILS=1       DYNA_DB1_POLL_TAILS=0
-opt ram_batches 1 DYNA_DB1_RAM_POLL_BATCHES=1 DYNA_DB1_RAM_POLL_BATCHES=0
-opt vdp_batches 1 DYNA_DB1_VDP_POLL_BATCHES=1 DYNA_DB1_VDP_POLL_BATCHES=0
+opt poll_tails    1 DYNA_DB1_POLL_TAILS=1        DYNA_DB1_POLL_TAILS=0
+opt ram_batches   1 DYNA_DB1_RAM_POLL_BATCHES=1  DYNA_DB1_RAM_POLL_BATCHES=0
+opt vdp_batches   1 DYNA_DB1_VDP_POLL_BATCHES=1  DYNA_DB1_VDP_POLL_BATCHES=0
+opt title_threads 1 DYNA_TITLE_ART_THREADS=1     DYNA_TITLE_ART_THREADS=0
+opt db2_wait      2 DYNA_DB2_VDP_POLL_BATCHES=1  DYNA_DB2_VDP_POLL_BATCHES=0
+opt chain        12 DYNA_NATIVE_CHAIN=1          DYNA_NATIVE_CHAIN=0
+opt vdp_planes   12 GENESIS_VDP_FAST_PLANES=1    GENESIS_VDP_FAST_PLANES=0
+opt vdp_sprites  12 GENESIS_VDP_FAST_SPRITES=1   GENESIS_VDP_FAST_SPRITES=0
+opt vdp_expand   12 GENESIS_VDP_FAST_EXPAND=1    GENESIS_VDP_FAST_EXPAND=0
+opt audio_async  12 GENESIS_AUDIO_ASYNC=1        GENESIS_AUDIO_ASYNC=0
+opt present_drop 12 GENESIS_PRESENT_DROP=1       GENESIS_PRESENT_DROP=0
 
-# 1. Binaries on the DB1 battle route, forward pass.
-ab bins1 b1 once base cand,@opts=on pgo,@opts=on
-# 2. Every toggle off on the candidate.
-ab bins1 b1 once cand|base,@opts=off
-# 3. Mirrored pass: A B C C B A cancels linear thermal drift.
-ab bins1 b1 reverse base cand,@opts=on pgo,@opts=on
-# 4. One toggle off at a time.
-loo toggles b1 cand|base fwd
-# 5. DB2 battle.
-ab bins2 b2 once base cand,@opts=on pgo,@opts=on
-# 6. Display path on the shorter DB1 route: VSync.
-ab display m1 once cand|base,@opts=on cand|base,@opts=on,@vsync=1 cand|base,@opts=on
-# 7. Headroom without the pacer.
-ab uncapped b1 once base,@pace=uncapped cand|base,@opts=on,@pace=uncapped
-# 8. CPU governor and cores.
-ab governor m1 once cand|base,@opts=on,@gov=performance cand|base,@opts=on,@gov=schedutil
-ab cores m1 once cand|base,@opts=on cand|base,@opts=on,@cpus=1 cand|base,@opts=on,@cpus=3
-# 9. Established engine switches.
-ab engine m1 once base base,DYNA_AOT_LOOKUP=binary base,DYNA_AOT_CODE_SPAN=0 base,GENESIS_ENGINE_WORKERS=off base
-# 10. Audio, storage and instrumentation cost.
-ab host m1 once base base,@audio=dummy base,@freq=44100 base,@replay=0 base,@profile=sd base,@trace=off base
-# 11. Second pass of the toggles and of DB2.
-loo toggles b1 cand|base rev
-ab bins2 b2 reverse base cand,@opts=on pgo,@opts=on
-# 12. Per-phase raster split of one battle frame.
-ab raster b1 once base,@raster=6070 cand|base,@opts=on,@raster=6070
+# 1. DB1 battle route as played (paced), late frames not presented.
+ab rc1 b1 once cand,@opts=on,@replay=0
+# 2. DB2 route as played (paced).
+ab rc2 b2 once cand,@opts=on,@replay=0
+# 3. DB1 headroom (uncapped, at most one present per panel refresh).
+ab un1 b1 once cand,@opts=on,@replay=0,@pace=uncapped
+# 4. DB1 menus with VSync on (what the menu launch uses).
+ab vsync m1 once cand,@opts=on,@replay=0,@vsync=1

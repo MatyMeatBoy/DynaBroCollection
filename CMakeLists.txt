@@ -167,7 +167,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/generated/db1step/db1step_module.c")
     list(FILTER _sources EXCLUDE REGEX "games/dyna_spec.c$")
     set_property(TARGET DynaBrothers1AOT PROPERTY SOURCES "${_sources}")
     file(GLOB STEP_PARTS CONFIGURE_DEPENDS "generated/db1step/db1step_part*.c")
-    target_sources(DynaBrothers1AOT PRIVATE games/step_adapter.c games/db2_ram.c games/db1_video.c games/db1_scenes.c games/db1_world.c games/db1_visible.c ${STEP_PARTS}
+    target_sources(DynaBrothers1AOT PRIVATE games/step_adapter.c games/sample_profiler.c games/db2_ram.c games/db1_video.c games/db1_scenes.c games/db1_world.c games/db1_visible.c ${STEP_PARTS}
         generated/db1step/db1step_module.c
         "${RECOMP_ROOT}/external/m68k-recomp-core/runtime/m68k_step.c")
     target_include_directories(DynaBrothers1AOT PRIVATE generated/db1step
@@ -206,7 +206,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/generated/db2step/db2step_module.c")
     list(FILTER _sources EXCLUDE REGEX "games/dyna_spec.c$")
     set_property(TARGET DynaBrothers2AOT PROPERTY SOURCES "${_sources}")
     file(GLOB STEP_PARTS CONFIGURE_DEPENDS "generated/db2step/db2step_part*.c")
-    target_sources(DynaBrothers2AOT PRIVATE games/step_adapter.c games/db2_ram.c ${STEP_PARTS}
+    target_sources(DynaBrothers2AOT PRIVATE games/step_adapter.c games/sample_profiler.c games/db2_ram.c ${STEP_PARTS}
         generated/db2step/db2step_module.c
         "${RECOMP_ROOT}/external/m68k-recomp-core/runtime/m68k_step.c")
     target_include_directories(DynaBrothers2AOT PRIVATE generated/db2step

@@ -638,6 +638,7 @@ run_leg() {
     cp "$run/samples.tsv" "$leg_dir/samples.tsv"
     [ -f "$run/exit.png" ] && cp "$run/exit.png" "$leg_dir/exit.png"
     [ -s "$run/dmesg.txt" ] && cp "$run/dmesg.txt" "$leg_dir/dmesg.txt"
+    [ -s "$profile/sample-profile.txt" ] && cp "$profile/sample-profile.txt" "$leg_dir/sample-profile.txt"
     if [ -s "$run/freq-before.txt" ]; then
         cp "$run/freq-before.txt" "$leg_dir/freq-before.txt"
         cat "$policy/stats/time_in_state" >"$leg_dir/freq-after.txt" 2>/dev/null
