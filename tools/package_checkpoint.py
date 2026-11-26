@@ -53,8 +53,8 @@ def inventory(folder):
 def stage(candidate):
     if git('status','--porcelain'):raise RuntimeError('Commit the source checkpoint before staging')
     sys.path.insert(0,str(ROOT))
-    from tools.build import verify_engine_checkout, ENGINE_SHA, UI_SHA, CONTROLLER_DB_SHA
-    verify_engine_checkout(ROOT/'upstream/segagenesisrecomp',ENGINE_SHA,ROOT/'patches/0001-explicit-pc-mainloop.patch')
+    from tools.build import verify_engine_checkout, ENGINE_SHA, UI_SHA, CONTROLLER_DB_SHA, ENGINE_SUBMODULE_PATCHES
+    verify_engine_checkout(ROOT/'upstream/segagenesisrecomp',ENGINE_SHA,ROOT/'patches/0001-explicit-pc-mainloop.patch',{k:ROOT/v for k,v in ENGINE_SUBMODULE_PATCHES.items()})
     verify_engine_checkout(ROOT/'upstream/recomp-ui',UI_SHA,ROOT/'patches/0002-dyna-launcher.patch')
     for name,expected in [('controller-db',CONTROLLER_DB_SHA)]:
         if git('-C',str(ROOT/'upstream'/name),'rev-parse','HEAD')!=expected or git('-C',str(ROOT/'upstream'/name),'status','--porcelain'):

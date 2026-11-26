@@ -20,23 +20,39 @@ DB2_SHA = '1d3f08e235fa8e51b9656820fabfb5b703acaf36bc34d5378a3f9613d453bb76'
 PATCH_SHA = '01be7ab1e20d5603bca9da531e18f9f0baf178d0e64aa5c049c3a1f3a92000d2'
 
 
-def verify_engine_checkout(engine: Path, expected_sha: str, patch: Path):
-    def git(*args):
-        return subprocess.check_output(['git', '-C', str(engine), *args])
+# Engine submodules that carry an exact approved patch on top of their pin.
+ENGINE_SUBMODULE_PATCHES = {
+    'external/m68k-recomp-core': 'patches/0003-m68k-core-chain.patch',
+}
 
+
+def verify_engine_checkout(engine: Path, expected_sha: str, patch: Path, submodule_patches=None):
+    def git(*args, cwd=engine):
+        return subprocess.check_output(['git', '-C', str(cwd), *args])
+
+    submodule_patches = submodule_patches or {}
     if git('rev-parse', 'HEAD').decode().strip() != expected_sha:
         raise RuntimeError('Engine commit differs from the qualified pin')
-    if git('diff', '--binary', 'HEAD', '--') != patch.read_bytes():
+    # A patched submodule keeps its pinned commit; only its work tree differs.
+    if git('diff', '--binary', '--ignore-submodules=dirty', 'HEAD', '--') != patch.read_bytes():
         raise RuntimeError('Engine has changes beyond the exact approved adapter patch; existing work was preserved')
-    status = git('status', '--porcelain', '--untracked-files=normal').decode()
+    status = git('status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=dirty').decode()
     if any(line.startswith('??') for line in status.splitlines()):
         raise RuntimeError('Engine has untracked files; preserve and inspect them before building')
     submodules = git('submodule', 'status', '--recursive').decode()
     if any(line and line[0] != ' ' for line in submodules.splitlines()):
         raise RuntimeError('Engine submodules differ from their pinned commits or are not initialized')
-    dirty = git('submodule', 'foreach', '--quiet', '--recursive', 'git status --porcelain --untracked-files=normal')
-    if dirty.strip():
-        raise RuntimeError('Engine submodule contains local changes; existing work was preserved')
+    for line in submodules.splitlines():
+        path = line[1:].split()[1]
+        sub = engine / path
+        expected = submodule_patches.get(path)
+        if expected is not None:
+            if git('diff', '--binary', 'HEAD', '--', cwd=sub) != Path(expected).read_bytes():
+                raise RuntimeError(f'Engine submodule {path} differs from its exact approved patch')
+            if any(l.startswith('??') for l in git('status', '--porcelain', cwd=sub).decode().splitlines()):
+                raise RuntimeError(f'Engine submodule {path} has untracked files')
+        elif git('status', '--porcelain', '--untracked-files=normal', cwd=sub).strip():
+            raise RuntimeError('Engine submodule contains local changes; existing work was preserved')
 
 
 def default_input_root(root=ROOT):
@@ -113,7 +129,13 @@ def main():
     if not applied:
         run('check-engine-adapter', ['git', 'apply', '--check', patch], cwd=engine)
         run('apply-engine-adapter', ['git', 'apply', '--index', patch], cwd=engine)
-    verify_engine_checkout(engine, ENGINE_SHA, patch)
+    core_patches = {path: ROOT / rel for path, rel in ENGINE_SUBMODULE_PATCHES.items()}
+    for path, core_patch in core_patches.items():
+        sub = engine / path
+        if subprocess.run(['git', 'apply', '--reverse', '--check', str(core_patch)], cwd=sub, capture_output=True).returncode:
+            run('check-core-adapter', ['git', 'apply', '--check', core_patch], cwd=sub)
+            run('apply-core-adapter', ['git', 'apply', '--index', core_patch], cwd=sub)
+    verify_engine_checkout(engine, ENGINE_SHA, patch, core_patches)
     ui = ROOT / 'upstream/recomp-ui'
     if not ui.exists():
         run('clone-ui', ['git', 'clone', '--no-checkout', 'https://github.com/mstan/recomp-ui.git', ui])

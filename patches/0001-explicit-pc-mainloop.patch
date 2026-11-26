@@ -18,13 +18,6 @@ index 699f986..d0bcf4d 100644
      host_stream.c
      host_atomic_file.c
      persist_writer.c
-diff --git a/external/m68k-recomp-core b/external/m68k-recomp-core
-index 6f705f2..291b24b 160000
---- a/external/m68k-recomp-core
-+++ b/external/m68k-recomp-core
-@@ -1 +1 @@
--Subproject commit 6f705f274f994250a473be4e11a1113e344bca8e
-+Subproject commit 291b24b02aa8aa251a3dd25cd7a56577eb8457ce
 diff --git a/runner/app_config.c b/runner/app_config.c
 index 1f3f7f8..701faee 100644
 --- a/runner/app_config.c
