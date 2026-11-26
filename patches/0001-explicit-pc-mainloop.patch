@@ -83,7 +83,7 @@ index 6babc61..684d2b5 100644
      int internal_scale;     /* local GPU density, 1..64; applied at launch */
      int integer_scale;      /* 1 = whole-number output scale, square pixels */
 diff --git a/runner/audio.c b/runner/audio.c
-index ef618a4..ee0e3dd 100644
+index ef618a4..dc8d8b3 100644
 --- a/runner/audio.c
 +++ b/runner/audio.c
 @@ -49,6 +49,12 @@ static uint64_t s_trace_callbacks,s_trace_callback_peak_us;
@@ -119,9 +119,27 @@ index ef618a4..ee0e3dd 100644
      s_prepare_ticks = s_publish_ticks = s_publish_max_ticks = 0;
      s_exclusion_ticks = 0;
      s_prepared_blocks = s_legacy_blocks = 0;
-@@ -191,6 +201,10 @@ int audio_init(int psg_sample_rate)
+@@ -166,6 +176,11 @@ int audio_init(int psg_sample_rate)
+     want.format   = AUDIO_S16SYS;
+     want.channels = 2;
+     want.samples  = 1024;
++    {   /* GENESIS_AUDIO_DEVICE_SAMPLES: device block (power of two, 256..4096). */
++        const char *e = getenv("GENESIS_AUDIO_DEVICE_SAMPLES");
++        long v = e ? strtol(e, NULL, 10) : 0;
++        if (v >= 256 && v <= 4096 && !(v & (v - 1))) want.samples = (Uint16)v;
++    }
+     want.callback = genesis_audio_callback;
+ 
+     /* Allow SDL to renegotiate the request; the bridge keys off got.freq. */
+@@ -190,7 +205,16 @@ int audio_init(int psg_sample_rate)
+      * and stretch_enable (default 1) conceals brief producer stalls by a
       * pitch-preserving loop of recent audio instead of fading to silence. */
      cfg.preroll_ms     = 200.0;
++    {   /* GENESIS_AUDIO_TARGET_MS: steady-state bridge fill (latency), 20..200. */
++        const char *e = getenv("GENESIS_AUDIO_TARGET_MS");
++        double v = e ? strtod(e, NULL) : 0.0;
++        if (v >= 20.0 && v <= 200.0) { cfg.target_ms = v; if (cfg.preroll_ms < v) cfg.preroll_ms = v; }
++    }
      cfg.stretch_enable = 1;     /* conceal on (defaults to 1; pinned explicit) */
 +#ifdef DYNA_R36S
 +    cfg.stretch_limit_ms = 15.0;
@@ -130,7 +148,7 @@ index ef618a4..ee0e3dd 100644
      if (rab_init(&s_bridge, &cfg) != 0) {
          fprintf(stderr, "audio: rab_init (DRC bridge) failed\n");
          SDL_CloseAudioDevice(s_dev); s_dev = 0;
-@@ -208,9 +222,9 @@ int audio_init(int psg_sample_rate)
+@@ -208,9 +232,9 @@ int audio_init(int psg_sample_rate)
       * reaches the pre-roll fill, then fades in (clean startup, no edge click). */
      SDL_PauseAudioDevice(s_dev, 0);
      fprintf(stderr, "[audio] DRC bridge: %d Hz internal -> %d Hz device "
@@ -142,7 +160,7 @@ index ef618a4..ee0e3dd 100644
      return 0;
  }
  
-@@ -236,9 +250,13 @@ void audio_close(void)
+@@ -236,9 +260,13 @@ void audio_close(void)
      if (s_buffer_trace && s_perf_freq) {
          uint64_t blocks = s_prepared_blocks + s_legacy_blocks;
          fprintf(stderr, "[audio buffer ownership] prepared=%llu fallback=%llu "
@@ -156,7 +174,35 @@ index ef618a4..ee0e3dd 100644
                  blocks ? 1e6 * (double)s_prepare_ticks / s_perf_freq / blocks : 0,
                  blocks ? 1e6 * (double)s_publish_ticks / s_perf_freq / blocks : 0,
                  1e6 * (double)s_publish_max_ticks / s_perf_freq,
-@@ -320,15 +338,18 @@ void audio_flush(uint32_t wall_frame, int realtime,
+@@ -297,6 +325,27 @@ void audio_flush(uint32_t wall_frame, int realtime,
+     if (psg_frames > OUT_BUF_FRAMES)
+         psg_frames = OUT_BUF_FRAMES;
+ 
++    /* GENESIS_AUDIO_LEVEL_STATS=1: peak FM and PSG sample per 60 flushes, so a
++     * device run shows whether the synthesized music itself goes silent. */
++    {
++        static int on = -1; static unsigned n; static int fm_peak, psg_peak;
++        if (on < 0) { const char *e = getenv("GENESIS_AUDIO_LEVEL_STATS"); on = e && *e == '1'; }
++        if (on) {
++            for (size_t i = 0; fm_buf && i < fm_frames * 2; ++i) {
++                int v = fm_buf[i] < 0 ? -fm_buf[i] : fm_buf[i];
++                if (v > fm_peak) fm_peak = v;
++            }
++            for (size_t i = 0; i < psg_frames; ++i) {
++                int v = psg_buf[i] < 0 ? -psg_buf[i] : psg_buf[i];
++                if (v > psg_peak) psg_peak = v;
++            }
++            if (++n % 60u == 0) {
++                fprintf(stderr, "[LEVEL] s=%u fm=%d psg=%d\n", n / 60u - 1u, fm_peak, psg_peak);
++                fm_peak = psg_peak = 0;
++            }
++        }
++    }
++
+     /* Delivery observability: capture the flush-entry timestamp here. Snapshot
+      * the bridge's callback-owned counters/fill under the publication lock
+      * below, then record/print events after releasing it. The pre-publication
+@@ -320,15 +369,18 @@ void audio_flush(uint32_t wall_frame, int realtime,
       * This is now a FIXED ratio-1 conversion, never rate-modulated: the DRC
       * bridge owns the band-limited downsample to the device rate and the
       * clock-domain servo, so this mix never drops/duplicates a sample. */
@@ -177,7 +223,7 @@ index ef618a4..ee0e3dd 100644
                  l += (int32_t)fm_buf[fi * 2 + 0] / FM_VOL_DIV;               \
                  r += (int32_t)fm_buf[fi * 2 + 1] / FM_VOL_DIV;               \
              }                                                                \
-@@ -378,14 +399,65 @@ void audio_flush(uint32_t wall_frame, int realtime,
+@@ -378,14 +430,65 @@ void audio_flush(uint32_t wall_frame, int realtime,
          if (s_buffer_trace && s_playback_enabled)
              s_prepare_ticks += SDL_GetPerformanceCounter() - prepare_begin;
          Uint64 begin = SDL_GetPerformanceCounter();
@@ -245,7 +291,7 @@ index ef618a4..ee0e3dd 100644
          s_host_timing.conceal_events = s_bridge.stats.stretch_events;
          s_host_timing.concealed_frames = s_bridge.stats.stretch_frames;
          s_host_timing.fill_us = (uint32_t)(rab_fill_ms(&s_bridge) * 1000.0);
-@@ -427,6 +499,7 @@ void audio_flush(uint32_t wall_frame, int realtime,
+@@ -427,6 +530,7 @@ void audio_flush(uint32_t wall_frame, int realtime,
          s_stats.turbo_dropped_flushes++;
      }
  
@@ -253,7 +299,7 @@ index ef618a4..ee0e3dd 100644
      /* Stats */
      s_stats.last_fm_frames  = fm_frames;
      s_stats.last_psg_frames = psg_frames;
-@@ -505,7 +578,8 @@ void audio_get_bridge_counts(uint64_t *pushed, uint64_t *overflow_drops)
+@@ -505,7 +609,8 @@ void audio_get_bridge_counts(uint64_t *pushed, uint64_t *overflow_drops)
      rab_get_stats(&s_bridge, &stats);
      SDL_UnlockAudioDevice(s_dev);
      *pushed = stats.pushed_frames;
