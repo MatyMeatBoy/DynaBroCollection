@@ -565,7 +565,37 @@ static void video_choice(const char *path){
     if(v==2)setenv("GENESIS_NO_VSYNC","1",1);else unsetenv("GENESIS_NO_VSYNC");
 #endif
 }
+/* Measured speed switches, on by default in every build (GA36 device and
+ * ARMv7 VM: identical state, audio, image and WAV hashes). A value already in
+ * the environment wins, so NAME=0 turns one off. load_settings runs before
+ * the engine initialises audio, the machine and the main loop. */
+static void default_env(const char *name,const char *value){
+    if(getenv(name))return;
+#ifdef _WIN32
+    _putenv_s(name,value);
+#else
+    setenv(name,value,0);
+#endif
+}
+static void runtime_defaults(void){
+    static const char *const all[][2]={
+        {"DYNA_NATIVE_CHAIN","1"},{"DYNA_CHAIN_INLINE_BUDGET","1"},
+        {"DYNA_DB1_POLL_TAILS","1"},{"DYNA_DB1_RAM_POLL_BATCHES","1"},
+        {"DYNA_DB1_VDP_POLL_BATCHES","1"},{"DYNA_DB2_VDP_POLL_BATCHES","1"},
+        {"DYNA_TITLE_ART_THREADS","1"},{"GENESIS_AUDIO_ASYNC","1"},
+        {"GENESIS_VDP_FAST_PLANES","1"},{"GENESIS_VDP_FAST_SPRITES","1"},
+        {"GENESIS_VDP_FAST_EXPAND","1"},{"GENESISRECOMP_THUMB_EVERY","4"},
+    };
+    for(unsigned i=0;i<sizeof all/sizeof all[0];++i)default_env(all[i][0],all[i][1]);
+#if defined(DYNA_R36S) || defined(__ANDROID__)
+    /* Handhelds: skip presenting late frames on panels whose swap blocks
+     * (GA36 ~55 Hz), and no per-frame feedback replay hashing. */
+    default_env("GENESIS_PRESENT_DROP","1");
+    default_env("GENESIS_REPLAY_RECORD","0");
+#endif
+}
 static void settings(const char *path){
+    runtime_defaults();
     video_choice(path);
     dyna_language_settings_load(path);
 #ifdef DYNA_HAS_JP

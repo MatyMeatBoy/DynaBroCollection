@@ -112,7 +112,7 @@ def main():
     applied = subprocess.run(['git', 'apply', '--reverse', '--check', str(patch)], cwd=engine, capture_output=True).returncode == 0
     if not applied:
         run('check-engine-adapter', ['git', 'apply', '--check', patch], cwd=engine)
-        run('apply-engine-adapter', ['git', 'apply', patch], cwd=engine)
+        run('apply-engine-adapter', ['git', 'apply', '--index', patch], cwd=engine)
     verify_engine_checkout(engine, ENGINE_SHA, patch)
     ui = ROOT / 'upstream/recomp-ui'
     if not ui.exists():

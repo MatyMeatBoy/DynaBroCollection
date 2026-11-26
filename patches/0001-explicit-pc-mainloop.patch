@@ -1,3 +1,30 @@
+diff --git a/cmake/GenesisRecompRunner.cmake b/cmake/GenesisRecompRunner.cmake
+index 699f986..d0bcf4d 100644
+--- a/cmake/GenesisRecompRunner.cmake
++++ b/cmake/GenesisRecompRunner.cmake
+@@ -53,6 +53,7 @@ set(GENESIS_RUNNER_CORE_SOURCES
+     host_wait.c
+     sim_step.c
+     engine_worker.c
++    engine_pool.c
+     host_stream.c
+     host_atomic_file.c
+     persist_writer.c
+@@ -105,6 +106,7 @@ set(GENESIS_RUNNER_RECONCILED_SOURCES
+     cosim_state.c
+     sim_step.c
+     engine_worker.c
++    engine_pool.c
+     host_stream.c
+     host_atomic_file.c
+     persist_writer.c
+diff --git a/external/m68k-recomp-core b/external/m68k-recomp-core
+index 6f705f2..291b24b 160000
+--- a/external/m68k-recomp-core
++++ b/external/m68k-recomp-core
+@@ -1 +1 @@
+-Subproject commit 6f705f274f994250a473be4e11a1113e344bca8e
++Subproject commit 291b24b02aa8aa251a3dd25cd7a56577eb8457ce
 diff --git a/runner/app_config.c b/runner/app_config.c
 index 1f3f7f8..701faee 100644
 --- a/runner/app_config.c
@@ -63,10 +90,43 @@ index 6babc61..684d2b5 100644
      int internal_scale;     /* local GPU density, 1..64; applied at launch */
      int integer_scale;      /* 1 = whole-number output scale, square pixels */
 diff --git a/runner/audio.c b/runner/audio.c
-index ef618a4..e83b3f0 100644
+index ef618a4..ee0e3dd 100644
 --- a/runner/audio.c
 +++ b/runner/audio.c
-@@ -191,6 +191,10 @@ int audio_init(int psg_sample_rate)
+@@ -49,6 +49,12 @@ static uint64_t s_trace_callbacks,s_trace_callback_peak_us;
+ static uint64_t s_trace_wait_peak_us,s_trace_conceals,s_trace_repeated;
+ static uint64_t s_trace_underruns,s_trace_overflows;
+ static uint64_t s_trace_final_fill_us;
++/* Publish blocks without SDL_LockAudioDevice while the ring has guarded room.
++ * SDL holds that lock for the whole callback, and the handheld resampler can
++ * take several milliseconds per block, stalling the emulation thread. Set
++ * GENESIS_AUDIO_LOCKFREE=0 to restore exclusion on every flush. */
++static int s_lockfree = 1;
++static uint64_t s_lockfree_blocks, s_locked_blocks, s_lockfree_drops, s_lockfree_drop_frames;
+ 
+ /* SDL pull callback: the device asks for `len` bytes of stereo S16; the bridge
+  * resamples from the internal mix rate to the device rate under DRC and emits
+@@ -63,7 +69,8 @@ static void genesis_audio_callback(void *user, Uint8 *stream, int len)
+     rab_pull(&s_bridge, (int16_t *)stream, frames);
+     uint32_t elapsed = (uint32_t)((SDL_GetPerformanceCounter() - begin)
+                                 * 1000000ull / s_perf_freq);
+-    if (elapsed > s_callback_peak_us) s_callback_peak_us = elapsed;
++    if (elapsed > __atomic_load_n(&s_callback_peak_us, __ATOMIC_RELAXED))
++        __atomic_store_n(&s_callback_peak_us, elapsed, __ATOMIC_RELAXED);
+     if (s_buffer_trace) {
+         ++s_trace_callbacks;
+         if (elapsed > s_trace_callback_peak_us) s_trace_callback_peak_us = elapsed;
+@@ -148,6 +155,9 @@ int audio_init(int psg_sample_rate)
+     s_mix_rate = (double)psg_sample_rate;
+     const char *buffer_trace = getenv("GENESIS_AUDIO_BUFFER_TRACE");
+     s_buffer_trace = buffer_trace && *buffer_trace && strcmp(buffer_trace, "0");
++    const char *lockfree = getenv("GENESIS_AUDIO_LOCKFREE");
++    s_lockfree = !(lockfree && !strcmp(lockfree, "0"));
++    s_lockfree_blocks = s_locked_blocks = s_lockfree_drops = s_lockfree_drop_frames = 0;
+     s_prepare_ticks = s_publish_ticks = s_publish_max_ticks = 0;
+     s_exclusion_ticks = 0;
+     s_prepared_blocks = s_legacy_blocks = 0;
+@@ -191,6 +201,10 @@ int audio_init(int psg_sample_rate)
       * pitch-preserving loop of recent audio instead of fading to silence. */
      cfg.preroll_ms     = 200.0;
      cfg.stretch_enable = 1;     /* conceal on (defaults to 1; pinned explicit) */
@@ -77,6 +137,657 @@ index ef618a4..e83b3f0 100644
      if (rab_init(&s_bridge, &cfg) != 0) {
          fprintf(stderr, "audio: rab_init (DRC bridge) failed\n");
          SDL_CloseAudioDevice(s_dev); s_dev = 0;
+@@ -208,9 +222,9 @@ int audio_init(int psg_sample_rate)
+      * reaches the pre-roll fill, then fades in (clean startup, no edge click). */
+     SDL_PauseAudioDevice(s_dev, 0);
+     fprintf(stderr, "[audio] DRC bridge: %d Hz internal -> %d Hz device "
+-            "(preroll %.0f ms, conceal %s)\n",
++            "(preroll %.0f ms, conceal %s, publish %s)\n",
+             psg_sample_rate, got.freq, cfg.preroll_ms,
+-            cfg.stretch_enable ? "on" : "off");
++            cfg.stretch_enable ? "on" : "off", s_lockfree ? "lock-free" : "locked");
+     return 0;
+ }
+ 
+@@ -236,9 +250,13 @@ void audio_close(void)
+     if (s_buffer_trace && s_perf_freq) {
+         uint64_t blocks = s_prepared_blocks + s_legacy_blocks;
+         fprintf(stderr, "[audio buffer ownership] prepared=%llu fallback=%llu "
++                "lockfree=%llu locked=%llu dropped=%llu "
+                 "prepare_us=%.3f publish_body_us=%.3f publish_max_us=%.3f exclusion_us=%.3f\n",
+                 (unsigned long long)s_prepared_blocks,
+                 (unsigned long long)s_legacy_blocks,
++                (unsigned long long)s_lockfree_blocks,
++                (unsigned long long)s_locked_blocks,
++                (unsigned long long)s_lockfree_drops,
+                 blocks ? 1e6 * (double)s_prepare_ticks / s_perf_freq / blocks : 0,
+                 blocks ? 1e6 * (double)s_publish_ticks / s_perf_freq / blocks : 0,
+                 1e6 * (double)s_publish_max_ticks / s_perf_freq,
+@@ -320,15 +338,18 @@ void audio_flush(uint32_t wall_frame, int realtime,
+      * This is now a FIXED ratio-1 conversion, never rate-modulated: the DRC
+      * bridge owns the band-limited downsample to the device rate and the
+      * clock-domain servo, so this mix never drops/duplicates a sample. */
++    const int32_t vdiv = s_psg_vol_div;
++    const int fm_same = (fm_frames == psg_frames);
+     #define MIX_INTO(out_n)                                                  \
+         for (size_t i = 0; i < (out_n); i++) {                               \
+             size_t si = (out_n) == psg_frames ? i                            \
+                         : i * psg_frames / (out_n);                          \
+-            int32_t p = (int32_t)psg_buf[si] / s_psg_vol_div;                \
++            int32_t p = (int32_t)psg_buf[si];                                \
++            p = (vdiv == 8) ? ((p + ((p >> 31) & 7)) >> 3) : p / vdiv;      \
+             int32_t l = p;                                                   \
+             int32_t r = p;                                                   \
+             if (fm_buf != NULL && fm_frames > 0) {                           \
+-                size_t fi = si * fm_frames / psg_frames;                     \
++                size_t fi = fm_same ? si : si * fm_frames / psg_frames;      \
+                 l += (int32_t)fm_buf[fi * 2 + 0] / FM_VOL_DIV;               \
+                 r += (int32_t)fm_buf[fi * 2 + 1] / FM_VOL_DIV;               \
+             }                                                                \
+@@ -378,14 +399,65 @@ void audio_flush(uint32_t wall_frame, int realtime,
+         if (s_buffer_trace && s_playback_enabled)
+             s_prepare_ticks += SDL_GetPerformanceCounter() - prepare_begin;
+         Uint64 begin = SDL_GetPerformanceCounter();
++        if (s_lockfree) {
++            /* Snapshot the consumer's last published pull, then publish without
++             * waiting for an in-flight callback. When muted, nothing is pushed. */
++            uint64_t conceals, repeated, underruns;
++            rab_get_published(&s_bridge, &conceals, &repeated, &underruns);
++            double fill = rab_fill_ms_concurrent(&s_bridge);
++            int published = !s_playback_enabled ||
++                rab_try_push_concurrent(&s_bridge, s_prepared, (int)psg_frames);
++            /* No guarded room means the producer is running ahead of real
++             * time (uncapped or turbo-like pacing). The locked path would only
++             * drop the oldest queued audio after waiting for the callback;
++             * drop this block instead and never stall the emulation thread. */
++            int dropped = !published;
++            if (dropped) { ++s_lockfree_drops; s_lockfree_drop_frames += psg_frames; }
++            {
++                Uint64 ended = SDL_GetPerformanceCounter();
++                uint32_t fill_ms = (uint32_t)(fill + 0.5);
++                s_host_timing.lock_us = 0;
++                s_host_timing.callback_us =
++                    __atomic_exchange_n(&s_callback_peak_us, 0, __ATOMIC_RELAXED);
++                s_host_timing.conceal_events = conceals;
++                s_host_timing.concealed_frames = repeated;
++                s_host_timing.fill_us = (uint32_t)(fill * 1000.0);
++                if (s_playback_enabled && !dropped) ++s_lockfree_blocks;
++                if (s_buffer_trace && s_playback_enabled) {
++                    Uint64 ticks = ended - begin;
++                    s_publish_ticks += ticks;
++                    if (ticks > s_publish_max_ticks) s_publish_max_ticks = ticks;
++                    ++s_prepared_blocks;
++                    s_trace_conceals = conceals;
++                    s_trace_repeated = repeated;
++                    s_trace_underruns = underruns;
++                }
++                s_depth_ring[s_depth_head].wall_frame   = wall_frame;
++                s_depth_ring[s_depth_head].queued_bytes = fill_ms;
++                s_depth_ring[s_depth_head].wall_dt_us   = dt_us;
++                s_depth_head = (s_depth_head + 1) % DEPTH_RING_SIZE;
++                s_depth_count++;
++                if (s_stats.total_flushes >= DELIVERY_WARMUP_FLUSHES) {
++                    if (fill_ms < s_stats.min_queued_bytes)
++                        s_stats.min_queued_bytes = fill_ms;
++                    if (underruns != s_prev_underruns) {
++                        s_stats.underrun_flushes++;
++                        delivery_event(wall_frame, dt_us, 0);
++                    }
++                }
++                s_prev_underruns = underruns;
++                goto stats;
++            }
++        }
++        if (s_playback_enabled) ++s_locked_blocks;
+         SDL_LockAudioDevice(s_dev);
+         Uint64 locked_at = SDL_GetPerformanceCounter();
+         s_host_timing.lock_us = (uint32_t)((locked_at - begin)
+                                          * 1000000ull / s_perf_freq);
+         rab_stats bst; rab_get_stats(&s_bridge, &bst);
+         uint32_t fill_ms = (uint32_t)(rab_fill_ms(&s_bridge) + 0.5);
+-        s_host_timing.callback_us = s_callback_peak_us;
+-        s_callback_peak_us = 0;
++        s_host_timing.callback_us =
++            __atomic_exchange_n(&s_callback_peak_us, 0, __ATOMIC_RELAXED);
+         s_host_timing.conceal_events = s_bridge.stats.stretch_events;
+         s_host_timing.concealed_frames = s_bridge.stats.stretch_frames;
+         s_host_timing.fill_us = (uint32_t)(rab_fill_ms(&s_bridge) * 1000.0);
+@@ -427,6 +499,7 @@ void audio_flush(uint32_t wall_frame, int realtime,
+         s_stats.turbo_dropped_flushes++;
+     }
+ 
++stats:
+     /* Stats */
+     s_stats.last_fm_frames  = fm_frames;
+     s_stats.last_psg_frames = psg_frames;
+@@ -505,7 +578,8 @@ void audio_get_bridge_counts(uint64_t *pushed, uint64_t *overflow_drops)
+     rab_get_stats(&s_bridge, &stats);
+     SDL_UnlockAudioDevice(s_dev);
+     *pushed = stats.pushed_frames;
+-    *overflow_drops = stats.overflow_drops;
++    /* Blocks the lock-free publisher discarded count as overflow too. */
++    *overflow_drops = stats.overflow_drops + s_lockfree_drop_frames;
+ }
+ void audio_get_host_timing(AudioHostTiming *out) { *out = s_host_timing; }
+ uint32_t audio_queued_bytes(void) { return s_dev ? SDL_GetQueuedAudioSize(s_dev) : 0; }
+diff --git a/runner/audio/event_queue.c b/runner/audio/event_queue.c
+index 44819fe..b4611a1 100644
+--- a/runner/audio/event_queue.c
++++ b/runner/audio/event_queue.c
+@@ -176,6 +176,32 @@ void audio_event_push(uint32_t cycle_stamp, uint8_t port, uint8_t value)
+                         (unsigned long)cycle_stamp, g_snd_frame, g_snd_pcz);
+         }
+     }
++    /* GENESIS_AUDIO_KEYON_STATS=1: per guest second, FM key-ons (register
++     * $28 with an operator mask), FM writes and PSG writes, to stderr. Lets a
++     * long run show where music stops without dumping the whole stream. */
++    {
++        extern unsigned long g_snd_frame;
++        static int on = -1; static unsigned long sec = ~0ul;
++        static unsigned keyon, fm, psg, keyoff; static uint8_t addr;
++        if (on < 0) { const char *e = getenv("GENESIS_AUDIO_KEYON_STATS"); on = e && *e == '1'; }
++        if (on) {
++            unsigned long s = g_snd_frame / 60u;
++            if (s != sec) {
++                if (sec != ~0ul)
++                    fprintf(stderr, "[KEYON] s=%lu keyon=%u keyoff=%u fm=%u psg=%u\n",
++                            sec, keyon, keyoff, fm, psg);
++                sec = s; keyon = keyoff = fm = psg = 0;
++            }
++            if (port == AUDIO_PORT_PSG) ++psg;
++            else {
++                ++fm;
++                if (port == AUDIO_PORT_FM1_ADDR) addr = value;
++                else if (port == AUDIO_PORT_FM1_DATA && addr == 0x28) {
++                    if (value & 0xF0) ++keyon; else ++keyoff;
++                }
++            }
++        }
++    }
+ 
+     size_t next_head = (s_head + 1) % QUEUE_CAP;
+     if (next_head == s_tail) {
+diff --git a/runner/audio/mixer.c b/runner/audio/mixer.c
+index 4b86785..497ecc7 100644
+--- a/runner/audio/mixer.c
++++ b/runner/audio/mixer.c
+@@ -18,6 +18,7 @@
+ #include "ym2612.h"
+ #include "sn76489.h"
+ #include "fm_shadow.h"   /* verified-enhancement FM shadow (default OFF) */
++#include "../engine_worker.h"
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -29,7 +30,7 @@ static unsigned s_fm_filter_span=266,s_psg_filter_span=1118;
+ static int s_audition_enabled;
+ static int16_t s_aud_fm[8192*2],s_aud_fm_raw[8192*2],s_aud_psg[8192],s_aud_psg_raw[8192];
+ void audio_mixer_set_audition(int enabled,unsigned channels)
+-{
++{audio_mixer_join();
+     s_audition_enabled=enabled!=0;
+     ym2612_set_audition_channels(enabled?channels&127u:127u);
+     psg_set_audition_channels(enabled?(channels>>7)&15u:15u);
+@@ -37,7 +38,7 @@ void audio_mixer_set_audition(int enabled,unsigned channels)
+ 
+ 
+ void audio_mixer_set_filter_bypass(int bypass)
+-{
++{audio_mixer_join();
+     s_filter_bypass=bypass!=0;
+     if(!s_filter_started) {
+         s_fm_filter_mix=s_filter_bypass?s_fm_filter_span:0;
+@@ -61,7 +62,7 @@ static void filter_present(int16_t *out,const int16_t *raw,size_t count,
+ }
+ 
+ void audio_mixer_init(void)
+-{
++{audio_mixer_join();
+     ym2612_init();
+     psg_init();
+     /* Arm the FM shadow if opted in (GENESIS_AUDIO_SHADOW). Default OFF ⇒
+@@ -95,7 +96,7 @@ static int s_no_spread = 0, s_no_pairguard = 0, s_no_leftover = 0, s_no_clamp =
+ static AudioMixerExecutor s_executor;
+ static void *s_executor_context;
+ void audio_mixer_set_shadow_executor(AudioMixerExecutor executor,void *context)
+-{s_executor=executor;s_executor_context=context;}
++{audio_mixer_join();s_executor=executor;s_executor_context=context;}
+ static int mixer_outputs_disjoint(const int16_t *fm,size_t fm_cap,
+                                   const int16_t *psg,size_t psg_cap)
+ {
+@@ -183,10 +184,154 @@ static void mixer_read_toggles(void) {
+                 s_no_spread, s_no_pairguard, s_no_leftover, s_no_clamp);
+ }
+ 
++/* Apply one frame's ordered events to both chips and render the paired
++ * output. Runs on the owner thread, or on the async drain worker; it touches
++ * only chip, filter and raw scratch state, all owned by the drain until joined. */
++static int16_t raw_fm[8192*2],raw_psg[8192];
++static FILE *s_ad = NULL;
++static void mixer_apply_render(const AudioOrderedEvent *evs, size_t n_apply,
++                               uint32_t frame_end_cycle,
++                               int16_t *fm_stereo_out, size_t fm_cap, size_t *fm_written,
++                               int16_t *psg_mono_out, size_t psg_cap, size_t *psg_written)
++{
++    extern unsigned long g_snd_frame;
++    uint32_t fm_prev = 0, psg_prev = 0;
++    for (size_t i = 0; i < n_apply; i++) {
++        AudioEvent e = evs[i].e;
++        if (e.port == AUDIO_PORT_PSG) {
++            if (e.cycle_stamp < psg_prev) e.cycle_stamp = psg_prev;
++            uint32_t delta = e.cycle_stamp - psg_prev;
++            if (delta > 0) psg_advance(delta);
++            psg_write(e.value);
++            psg_prev = e.cycle_stamp;
++        } else {
++            /* FM ports 0..3 */
++            if (e.cycle_stamp < fm_prev) e.cycle_stamp = fm_prev;
++            uint32_t delta = e.cycle_stamp - fm_prev;
++            if (delta > 0) { ym2612_advance(delta); fm_shadow_advance(delta); }
++            /* Mirror the identical port/value into the shadow chip (no-op
++             * unless GENESIS_AUDIO_SHADOW is on) so it tracks the same
++             * register-write timeline as canon. */
++            switch (e.port) {
++                case AUDIO_PORT_FM1_ADDR: ym2612_write(0, e.value); fm_shadow_write(0, e.value); break;
++                case AUDIO_PORT_FM1_DATA: ym2612_write(1, e.value); fm_shadow_write(1, e.value); break;
++                case AUDIO_PORT_FM2_ADDR: ym2612_write(2, e.value); fm_shadow_write(2, e.value); break;
++                case AUDIO_PORT_FM2_DATA: ym2612_write(3, e.value); fm_shadow_write(3, e.value); break;
++                default: break;
++            }
++            fm_prev = e.cycle_stamp;
++        }
++        if (s_ad) {
++            if (e.port == AUDIO_PORT_PSG)
++                fprintf(s_ad, "f=%lu APP PSG $%02X cyc=%u pi=%u\n",
++                        g_snd_frame, e.value, e.cycle_stamp, (unsigned)evs[i].idx);
++            else
++                fprintf(s_ad, "f=%lu APP FM  p%u $%02X cyc=%u pi=%u\n",
++                        g_snd_frame, e.port, e.value, e.cycle_stamp, (unsigned)evs[i].idx);
++        }
++    }
++
++    /* Tail-advance each chip to end of wall frame. */
++    if (frame_end_cycle > fm_prev) {
++        ym2612_advance(frame_end_cycle - fm_prev);
++        fm_shadow_advance(frame_end_cycle - fm_prev);
++    }
++    if (frame_end_cycle > psg_prev) psg_advance (frame_end_cycle - psg_prev);
++
++    /* Match clownmdemu's per-Iterate sync-state reset: the sub-sample
++     * fractional cycle carried across is discarded at each frame
++     * boundary there (sync.psg.current_cycle is a per-Iterate local
++     * that resets to 0). Our persistent leftover caused sub-sample
++     * drift that may have been the boop source on long runs. */
++    if (!s_no_leftover) psg_reset_leftover();
++
++    /* Copy generated samples into the caller's buffers. */
++    size_t fm_avail  = ym2612_samples_available();
++    size_t psg_avail = psg_samples_available();
++    size_t fm_n  = fm_avail  < fm_cap  ? fm_avail  : fm_cap;
++    size_t psg_n = psg_avail < psg_cap ? psg_avail : psg_cap;
++
++    /* Chip scratch capacity is8192 samples. Drain paired outputs once, leaving
++     * the canonical queues/filter history independent of this preference. */
++    if(fm_stereo_out && fm_n>0) {
++        if(s_audition_enabled)ym2612_peek_audition(s_aud_fm,s_aud_fm_raw,fm_n);
++        ym2612_render_pair(fm_stereo_out,raw_fm,fm_n);
++    }
++    if(psg_mono_out && psg_n>0) {
++        if(s_audition_enabled)psg_peek_audition(s_aud_psg,s_aud_psg_raw,psg_n);
++        psg_render_pair(psg_mono_out,raw_psg,psg_n);
++    }
++
++    /* Verified-enhancement FM shadow: feed (canon, shadow) to the verifier and
++     * substitute the shadow FM samples into fm_stereo_out only when proven;
++     * revert loudly (DEGRADED) on divergence. No-op unless GENESIS_AUDIO_SHADOW
++     * is on, so this keeps fm_stereo_out byte-identical by default. Canon FM
++     * (just rendered above) remains the authoritative stream and the oracle. */
++    if (fm_stereo_out && fm_n > 0) fm_shadow_verify_and_substitute(fm_stereo_out, fm_n);
++
++    /* Enhanced FM remains an explicit separate choice. Never feed unfiltered
++     * native samples to its verifier or replace its proven output silently. */
++    if(s_audition_enabled) {
++        if(fm_stereo_out && fm_n>0)memcpy(fm_stereo_out,s_aud_fm,fm_n*2*sizeof *fm_stereo_out);
++        if(psg_mono_out && psg_n>0)memcpy(psg_mono_out,s_aud_psg,psg_n*sizeof *psg_mono_out);
++    }
++    if(fm_stereo_out && fm_n>0)
++        filter_present(fm_stereo_out,s_audition_enabled?s_aud_fm_raw:raw_fm,fm_n,2,&s_fm_filter_mix,s_fm_filter_span,s_audition_enabled||!fm_shadow_active());
++    if(psg_mono_out && psg_n>0)
++        filter_present(psg_mono_out,s_audition_enabled?s_aud_psg_raw:raw_psg,psg_n,1,&s_psg_filter_mix,s_psg_filter_span,1);
++    if((fm_stereo_out && fm_n>0) || (psg_mono_out && psg_n>0))s_filter_started=1;
++
++    if (fm_written)  *fm_written  = fm_n;
++    if (psg_written) *psg_written = psg_n;
++}
++
++typedef struct {
++    const AudioOrderedEvent *evs; size_t n_apply; uint32_t end;
++    int16_t *fm; size_t fm_cap; size_t *fm_written;
++    int16_t *psg; size_t psg_cap; size_t *psg_written;
++} MixerApplyJob;
++static void mixer_apply_job(void *context)
++{
++    MixerApplyJob *j=(MixerApplyJob *)context;
++    mixer_apply_render(j->evs,j->n_apply,j->end,j->fm,j->fm_cap,j->fm_written,
++                       j->psg,j->psg_cap,j->psg_written);
++}
++/* GENESIS_AUDIO_ASYNC=1: the drain hands the chips to a persistent worker and
++ * returns; the frame's samples and the chips belong to that worker until
++ * audio_mixer_join(). Guest-visible YM status/timers live on the bus, so only
++ * host output and state snapshots wait for it. Diagnostic modes stay serial. */
++static GenesisWorker *s_async_worker;
++static int s_async_mode=-1,s_async_pending;
++static MixerApplyJob s_async_job;
++int audio_mixer_async_enabled(void)
++{
++    if(s_async_mode<0) {
++        const char *e=getenv("GENESIS_AUDIO_ASYNC");
++        s_async_mode=e && e[0]=='1' && !e[1];
++        if(s_async_mode) {
++            s_async_worker=genesis_worker_create();
++            if(!s_async_worker)s_async_mode=0;
++        }
++    }
++    return s_async_mode;
++}
++static int mixer_async_ready(void)
++{
++    return audio_mixer_async_enabled() && !s_ad && !s_audition_enabled && !fm_shadow_enabled();
++}
++void audio_mixer_join(void)
++{
++    if(s_async_pending) {
++        genesis_worker_join(s_async_worker);
++        s_async_pending=0;
++    }
++}
++
+ void audio_mixer_drain(uint32_t frame_end_cycle,
+                        int16_t *fm_stereo_out, size_t fm_cap, size_t *fm_written,
+                        int16_t *psg_mono_out,  size_t psg_cap, size_t *psg_written)
+ {
++    audio_mixer_join();   /* the previous frame may still own chips and evs */
+     mixer_read_toggles();
+ 
+     /* Always-on APPLIED-order capture (env GENESIS_AUDIO_APPLIEDDUMP=<path>):
+@@ -198,7 +343,7 @@ void audio_mixer_drain(uint32_t frame_end_cycle,
+      * write away from its issue order — i.e. where the own backend's two-axis
+      * stamps disagree with the faithful push order (which matches the oracle
+      * at envelope corr 1.000). No-op unless the env is set. */
+-    static FILE *s_ad = NULL; static int s_ad_init = 0;
++    static int s_ad_init = 0;
+     if (!s_ad_init) {
+         s_ad_init = 1;
+         const char *p = getenv("GENESIS_AUDIO_APPLIEDDUMP");
+@@ -268,7 +413,6 @@ void audio_mixer_drain(uint32_t frame_end_cycle,
+ 
+     /* Both serial and worker execution consume the same paired chip output.
+      * Selection/fade stays on the owner after shadow verification and join. */
+-    static int16_t raw_fm[8192*2],raw_psg[8192];
+     if(s_executor && fm_shadow_enabled() &&
+        mixer_outputs_disjoint(fm_stereo_out,fm_cap,psg_mono_out,psg_cap)){
+         MixerChipJob fm={evs,n_apply,frame_end_cycle,fm_stereo_out,fm_cap,0,0,raw_fm};
+@@ -299,91 +443,15 @@ void audio_mixer_drain(uint32_t frame_end_cycle,
+         if(psg_written)*psg_written=psg.written;
+         return;
+     }
+-    for (size_t i = 0; i < n_apply; i++) {
+-        AudioEvent e = evs[i].e;
+-        if (e.port == AUDIO_PORT_PSG) {
+-            if (e.cycle_stamp < psg_prev) e.cycle_stamp = psg_prev;
+-            uint32_t delta = e.cycle_stamp - psg_prev;
+-            if (delta > 0) psg_advance(delta);
+-            psg_write(e.value);
+-            psg_prev = e.cycle_stamp;
+-        } else {
+-            /* FM ports 0..3 */
+-            if (e.cycle_stamp < fm_prev) e.cycle_stamp = fm_prev;
+-            uint32_t delta = e.cycle_stamp - fm_prev;
+-            if (delta > 0) { ym2612_advance(delta); fm_shadow_advance(delta); }
+-            /* Mirror the identical port/value into the shadow chip (no-op
+-             * unless GENESIS_AUDIO_SHADOW is on) so it tracks the same
+-             * register-write timeline as canon. */
+-            switch (e.port) {
+-                case AUDIO_PORT_FM1_ADDR: ym2612_write(0, e.value); fm_shadow_write(0, e.value); break;
+-                case AUDIO_PORT_FM1_DATA: ym2612_write(1, e.value); fm_shadow_write(1, e.value); break;
+-                case AUDIO_PORT_FM2_ADDR: ym2612_write(2, e.value); fm_shadow_write(2, e.value); break;
+-                case AUDIO_PORT_FM2_DATA: ym2612_write(3, e.value); fm_shadow_write(3, e.value); break;
+-                default: break;
+-            }
+-            fm_prev = e.cycle_stamp;
+-        }
+-        if (s_ad) {
+-            if (e.port == AUDIO_PORT_PSG)
+-                fprintf(s_ad, "f=%lu APP PSG $%02X cyc=%u pi=%u\n",
+-                        g_snd_frame, e.value, e.cycle_stamp, (unsigned)evs[i].idx);
+-            else
+-                fprintf(s_ad, "f=%lu APP FM  p%u $%02X cyc=%u pi=%u\n",
+-                        g_snd_frame, e.port, e.value, e.cycle_stamp, (unsigned)evs[i].idx);
+-        }
+-    }
+-
+-    /* Tail-advance each chip to end of wall frame. */
+-    if (frame_end_cycle > fm_prev) {
+-        ym2612_advance(frame_end_cycle - fm_prev);
+-        fm_shadow_advance(frame_end_cycle - fm_prev);
+-    }
+-    if (frame_end_cycle > psg_prev) psg_advance (frame_end_cycle - psg_prev);
+-
+-    /* Match clownmdemu's per-Iterate sync-state reset: the sub-sample
+-     * fractional cycle carried across is discarded at each frame
+-     * boundary there (sync.psg.current_cycle is a per-Iterate local
+-     * that resets to 0). Our persistent leftover caused sub-sample
+-     * drift that may have been the boop source on long runs. */
+-    if (!s_no_leftover) psg_reset_leftover();
+-
+-    /* Copy generated samples into the caller's buffers. */
+-    size_t fm_avail  = ym2612_samples_available();
+-    size_t psg_avail = psg_samples_available();
+-    size_t fm_n  = fm_avail  < fm_cap  ? fm_avail  : fm_cap;
+-    size_t psg_n = psg_avail < psg_cap ? psg_avail : psg_cap;
+-
+-    /* Chip scratch capacity is8192 samples. Drain paired outputs once, leaving
+-     * the canonical queues/filter history independent of this preference. */
+-    if(fm_stereo_out && fm_n>0) {
+-        if(s_audition_enabled)ym2612_peek_audition(s_aud_fm,s_aud_fm_raw,fm_n);
+-        ym2612_render_pair(fm_stereo_out,raw_fm,fm_n);
+-    }
+-    if(psg_mono_out && psg_n>0) {
+-        if(s_audition_enabled)psg_peek_audition(s_aud_psg,s_aud_psg_raw,psg_n);
+-        psg_render_pair(psg_mono_out,raw_psg,psg_n);
+-    }
+-
+-    /* Verified-enhancement FM shadow: feed (canon, shadow) to the verifier and
+-     * substitute the shadow FM samples into fm_stereo_out only when proven;
+-     * revert loudly (DEGRADED) on divergence. No-op unless GENESIS_AUDIO_SHADOW
+-     * is on, so this keeps fm_stereo_out byte-identical by default. Canon FM
+-     * (just rendered above) remains the authoritative stream and the oracle. */
+-    if (fm_stereo_out && fm_n > 0) fm_shadow_verify_and_substitute(fm_stereo_out, fm_n);
+-
+-    /* Enhanced FM remains an explicit separate choice. Never feed unfiltered
+-     * native samples to its verifier or replace its proven output silently. */
+-    if(s_audition_enabled) {
+-        if(fm_stereo_out && fm_n>0)memcpy(fm_stereo_out,s_aud_fm,fm_n*2*sizeof *fm_stereo_out);
+-        if(psg_mono_out && psg_n>0)memcpy(psg_mono_out,s_aud_psg,psg_n*sizeof *psg_mono_out);
++    if (mixer_async_ready()) {
++        s_async_job=(MixerApplyJob){evs,n_apply,frame_end_cycle,fm_stereo_out,fm_cap,fm_written,
++                                    psg_mono_out,psg_cap,psg_written};
++        if (fm_written) *fm_written = 0;
++        if (psg_written) *psg_written = 0;
++        /* 1: published to the worker. 0: a worker-less build ran it inline. */
++        s_async_pending = genesis_worker_start(s_async_worker, mixer_apply_job, &s_async_job);
++        return;
+     }
+-    if(fm_stereo_out && fm_n>0)
+-        filter_present(fm_stereo_out,s_audition_enabled?s_aud_fm_raw:raw_fm,fm_n,2,&s_fm_filter_mix,s_fm_filter_span,s_audition_enabled||!fm_shadow_active());
+-    if(psg_mono_out && psg_n>0)
+-        filter_present(psg_mono_out,s_audition_enabled?s_aud_psg_raw:raw_psg,psg_n,1,&s_psg_filter_mix,s_psg_filter_span,1);
+-    if((fm_stereo_out && fm_n>0) || (psg_mono_out && psg_n>0))s_filter_started=1;
+-
+-    if (fm_written)  *fm_written  = fm_n;
+-    if (psg_written) *psg_written = psg_n;
++    mixer_apply_render(evs, n_apply, frame_end_cycle, fm_stereo_out, fm_cap, fm_written,
++                       psg_mono_out, psg_cap, psg_written);
+ }
+diff --git a/runner/audio/mixer.h b/runner/audio/mixer.h
+index 71c7df6..285025a 100644
+--- a/runner/audio/mixer.h
++++ b/runner/audio/mixer.h
+@@ -25,6 +25,10 @@ void audio_mixer_drain(uint32_t frame_end_cycle,
+                        int16_t *psg_mono_out,  size_t psg_cap, size_t *psg_written);
+ 
+ /* Call once at boot. */
++/* Wait for an asynchronous drain (GENESIS_AUDIO_ASYNC=1) to finish. Call
++ * before reading the drained sample buffers or the chips; no-op otherwise. */
++void audio_mixer_join(void);
++int audio_mixer_async_enabled(void);
+ void audio_mixer_init(void);
+ /* Explicit local audition, applied after canonical synthesis/verification.
+  * bits0..5 FM1..6, bit6 DAC, bits7..9 PSG tone1..3, bit10 noise.
+diff --git a/runner/audio/sn76489.c b/runner/audio/sn76489.c
+index 05ac56a..74fe918 100644
+--- a/runner/audio/sn76489.c
++++ b/runner/audio/sn76489.c
+@@ -16,6 +16,7 @@
+  * are unchanged, so all downstream mixing/resampling is unaffected.
+  */
+ #include "sn76489.h"        /* our wrapper API */
++void audio_mixer_join(void);
+ #include "genesis_clocks.h" /* GENESIS_MASTER_CLOCK_NTSC (our own constant) */
+ #include <string.h>
+ 
+@@ -245,6 +246,7 @@ static int sn_silent_span(SN76489 *p,int16_t *out,size_t samples)
+ 
+ void psg_init(void)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     sn_reset(&s_sn);
+     s_scratch_write = s_scratch_read = 0;
+     s_aud_separate=s_aud.mask!=15;s_aud_canonical_history=0;
+@@ -322,6 +324,7 @@ size_t psg_render_pair(int16_t *filtered,int16_t *unfiltered,size_t sample_count
+ 
+ void psg_set_audition_channels(unsigned mask)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     s_aud=audition_state();s_aud_canonical_history=0;
+     mask&=15u;if(mask!=15u)separate_audition_queue();s_aud.mask=mask;
+ }
+@@ -352,6 +355,7 @@ void psg_reset_leftover(void)
+ #include <stdio.h>
+ int psg_save_state(FILE *f)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) psg_init();
+     if (fwrite(&s_sn, sizeof s_sn, 1, f) != 1) return 0;
+     if (fwrite(&s_leftover_master_cycles, sizeof s_leftover_master_cycles, 1, f) != 1) return 0;
+@@ -366,6 +370,7 @@ int psg_save_state(FILE *f)
+  * + sample-clock leftover — the surface frame_snapshots.c zeroes. */
+ uint64_t psg_cosim_hash(void)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) psg_init();
+     uint64_t h = cosim_fnv_init();
+     for (int i = 0; i < 3; i++) h = cosim_fnv_u16(h, s_sn.tone_period[i]);
+@@ -388,6 +393,7 @@ uint64_t psg_cosim_hash(void)
+ #include <stdio.h>
+ /* Human-readable PSG field dump for co-sim drill (which field diverges?). */
+ int psg_cosim_dump(char *buf, int cap) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) psg_init();
+     return snprintf(buf, (size_t)cap,
+         "tone_p %u %u %u tone_c %d %d %d tone_o %u %u %u "
+@@ -404,6 +410,7 @@ int psg_cosim_dump(char *buf, int cap) {
+ 
+ size_t psg_rb_save(void *dst, size_t cap)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) psg_init();
+     uint32_t pend = (uint32_t)(s_scratch_write - s_scratch_read);
+     size_t need = sizeof s_sn + sizeof s_leftover_master_cycles + sizeof s_aud + sizeof pend +
+@@ -426,6 +433,7 @@ size_t psg_rb_save(void *dst, size_t cap)
+ 
+ int psg_rb_load(const void *src, size_t len)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) psg_init();
+     const uint8_t *i = (const uint8_t *)src;
+     uint32_t pend = 0;
+@@ -450,6 +458,7 @@ int psg_rb_load(const void *src, size_t len)
+ 
+ int psg_load_state(FILE *f)
+ {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if(!s_inited)psg_init();SN76489 state;uint32_t leftover;
+     unsigned mask;int32_t previous,output;
+     if(fread(&state,sizeof state,1,f)!=1 || fread(&leftover,sizeof leftover,1,f)!=1 ||
+diff --git a/runner/audio/ym2612_ymfm.cpp b/runner/audio/ym2612_ymfm.cpp
+index 982f24e..db448af 100644
+--- a/runner/audio/ym2612_ymfm.cpp
++++ b/runner/audio/ym2612_ymfm.cpp
+@@ -22,6 +22,7 @@
+  * likewise uses the default no-op timer interface and produces correct FM music.
+  */
+ #include "ymfm_opn.h"
++extern "C" void audio_mixer_join(void);
+ 
+ extern "C" {
+ #include "ym2612.h"
+@@ -214,6 +215,7 @@ void emit_samples(uint32_t count) {
+ } /* namespace */
+ 
+ extern "C" void ym2612_init(void) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_chip)
+         s_chip = new ymfm::ym2612(s_iface);
+     s_chip->reset();
+@@ -258,6 +260,7 @@ extern "C" size_t ym2612_render(int16_t *out, size_t sample_count) {
+ }
+ 
+ extern "C" void ym2612_set_audition_channels(unsigned mask) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     s_aud=audition_state();s_aud_canonical_history=false;
+     mask&=127u;if(mask!=127u)separate_audition_queue();s_aud.mask=mask;
+ }
+@@ -301,6 +304,7 @@ extern "C" uint32_t ym2612_sample_rate(void) {
+  * wrapper's sample-clock remainder and output-LPF state. The output scratch
+  * ring is transient (drained every frame) and is reset on load. */
+ extern "C" int ym2612_save_state(FILE *f) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) ym2612_init();
+     std::vector<uint8_t> buf;
+     ymfm::ymfm_saved_state st(buf, true);
+@@ -323,6 +327,7 @@ extern "C" int ym2612_save_state(FILE *f) {
+  * sample-clock remainder) but folded into an FNV-1a hash instead of a FILE.
+  * save_restore in save-mode is a pure read — side-effect-free on the chip. */
+ extern "C" uint64_t ym2612_cosim_hash(void) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) ym2612_init();
+     std::vector<uint8_t> buf;
+     ymfm::ymfm_saved_state st(buf, true);
+@@ -335,6 +340,7 @@ extern "C" uint64_t ym2612_cosim_hash(void) {
+ }
+ 
+ extern "C" size_t ym2612_rb_save(void *dst, size_t cap) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) ym2612_init();
+     std::vector<uint8_t> buf;
+     ymfm::ymfm_saved_state st(buf, true);
+@@ -364,6 +370,7 @@ extern "C" size_t ym2612_rb_save(void *dst, size_t cap) {
+ }
+ 
+ extern "C" int ym2612_rb_load(const void *src, size_t len) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) ym2612_init();
+     const uint8_t *i = (const uint8_t *)src;
+     const uint8_t *end = i + len;
+@@ -398,6 +405,7 @@ extern "C" int ym2612_rb_load(const void *src, size_t len) {
+ }
+ 
+ extern "C" int ym2612_load_state(FILE *f) {
++    audio_mixer_join(); /* async drain owns the chips until joined */
+     if (!s_inited) ym2612_init();
+     uint32_t n=0,master=0;int32_t previous[2],output[2];AuditionState audition;
+     if(fread(&n,sizeof n,1,f)!=1 || n>(1u<<20))return 0;
 diff --git a/runner/cmd_server.c b/runner/cmd_server.c
 index 754fb08..5d48def 100644
 --- a/runner/cmd_server.c
@@ -112,6 +823,228 @@ index 6e54035..b5a376b 100644
      for (int i = 0; i < 3; i++) h = cosim_fnv_u8(h, b->io_data[i]);
      for (int i = 0; i < 3; i++) h = cosim_fnv_u8(h, b->io_ctrl[i]);
      h = cosim_fnv_u8(h, b->version);
+diff --git a/runner/engine_pool.c b/runner/engine_pool.c
+new file mode 100644
+index 0000000..de13ca1
+--- /dev/null
++++ b/runner/engine_pool.c
+@@ -0,0 +1,174 @@
++#include "engine_pool.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#ifndef GENESIS_ENGINE_WORKERS
++#define GENESIS_ENGINE_WORKERS 1
++#endif
++#define POOL_MAX_WORKERS 7
++
++static void run_serial(int count, int grain, GenesisPoolKernel kernel, void *context)
++{
++    if (count > 0) kernel(context, 0, count);
++    (void)grain;
++}
++
++#if GENESIS_ENGINE_WORKERS
++#include <SDL2/SDL.h>
++
++typedef struct GenesisPool {
++    SDL_Thread *threads[POOL_MAX_WORKERS];
++    int workers;
++    SDL_mutex *mutex;
++    SDL_cond *start, *done;
++    unsigned generation;
++    int pending, stop;
++    GenesisPoolKernel kernel;
++    void *context;
++    int count, grain, chunks;
++    SDL_atomic_t next;
++} GenesisPool;
++
++static GenesisPool *s_pool;
++static int s_pool_state;          /* 0 unconfigured, 1 ready, -1 serial */
++static int s_forced_workers = -1;
++static SDL_threadID s_owner;
++static SDL_atomic_t s_busy;
++
++static void run_chunks(GenesisPool *p)
++{
++    for (;;) {
++        int chunk = SDL_AtomicAdd(&p->next, 1);
++        if (chunk >= p->chunks) break;
++        int begin = chunk * p->grain;
++        int end = begin + p->grain;
++        if (end > p->count) end = p->count;
++        p->kernel(p->context, begin, end);
++    }
++}
++
++static int pool_main(void *user)
++{
++    GenesisPool *p = (GenesisPool *)user;
++    unsigned seen = 0;
++    SDL_LockMutex(p->mutex);
++    for (;;) {
++        while (p->generation == seen && !p->stop) SDL_CondWait(p->start, p->mutex);
++        if (p->stop) break;
++        seen = p->generation;
++        SDL_UnlockMutex(p->mutex);
++        run_chunks(p);
++        SDL_LockMutex(p->mutex);
++        if (--p->pending == 0) SDL_CondSignal(p->done);
++    }
++    SDL_UnlockMutex(p->mutex);
++    return 0;
++}
++
++static int configured_workers(void)
++{
++    if (s_forced_workers >= 0) return s_forced_workers;
++    const char *e = getenv("GENESIS_POOL_THREADS");
++    int cpus = SDL_GetCPUCount();
++    int n = cpus > 1 ? cpus - 1 : 0;
++    if (n > 3) n = 3;
++    if (e && *e) n = atoi(e);
++    if (n < 0) n = 0;
++    if (n > POOL_MAX_WORKERS) n = POOL_MAX_WORKERS;
++    return n;
++}
++
++static void pool_destroy(GenesisPool *p)
++{
++    if (!p) return;
++    if (p->mutex) {
++        SDL_LockMutex(p->mutex);
++        p->stop = 1;
++        if (p->start) SDL_CondBroadcast(p->start);
++        SDL_UnlockMutex(p->mutex);
++    }
++    for (int i = 0; i < p->workers; ++i) SDL_WaitThread(p->threads[i], NULL);
++    if (p->start) SDL_DestroyCond(p->start);
++    if (p->done) SDL_DestroyCond(p->done);
++    if (p->mutex) SDL_DestroyMutex(p->mutex);
++    free(p);
++}
++
++static void pool_setup(void)
++{
++    s_pool_state = -1;
++    s_owner = SDL_ThreadID();
++    int want = configured_workers();
++    if (want <= 0) {
++        fprintf(stderr, "[engine pool] workers=0 (serial)\n");
++        return;
++    }
++    GenesisPool *p = (GenesisPool *)calloc(1, sizeof *p);
++    if (!p) return;
++    p->mutex = SDL_CreateMutex();
++    p->start = SDL_CreateCond();
++    p->done = SDL_CreateCond();
++    if (!p->mutex || !p->start || !p->done) { pool_destroy(p); return; }
++    for (int i = 0; i < want; ++i) {
++        p->threads[i] = SDL_CreateThread(pool_main, "Genesis pool", p);
++        if (!p->threads[i]) break;
++        p->workers++;
++    }
++    if (!p->workers) { pool_destroy(p); return; }
++    s_pool = p;
++    s_pool_state = 1;
++    fprintf(stderr, "[engine pool] workers=%d\n", p->workers);
++}
++
++int genesis_pool_workers(void)
++{
++    if (!s_pool_state) pool_setup();
++    return s_pool_state > 0 ? s_pool->workers : 0;
++}
++
++void genesis_pool_configure(int workers)
++{
++    genesis_pool_shutdown();
++    s_forced_workers = workers;
++}
++
++void genesis_pool_shutdown(void)
++{
++    if (s_pool_state > 0) pool_destroy(s_pool);
++    s_pool = NULL;
++    s_pool_state = 0;
++}
++
++void genesis_pool_for(int count, int grain, GenesisPoolKernel kernel, void *context)
++{
++    if (!kernel || count <= 0) return;
++    if (grain < 1) grain = 1;
++    if (!s_pool_state) pool_setup();
++    int chunks = (count + grain - 1) / grain;
++    if (s_pool_state <= 0 || chunks < 2 || SDL_ThreadID() != s_owner ||
++        !SDL_AtomicCAS(&s_busy, 0, 1)) {
++        run_serial(count, grain, kernel, context);
++        return;
++    }
++    GenesisPool *p = s_pool;
++    SDL_LockMutex(p->mutex);
++    p->kernel = kernel; p->context = context;
++    p->count = count; p->grain = grain; p->chunks = chunks;
++    SDL_AtomicSet(&p->next, 0);
++    p->pending = p->workers;
++    p->generation++;
++    SDL_CondBroadcast(p->start);
++    SDL_UnlockMutex(p->mutex);
++    run_chunks(p);
++    SDL_LockMutex(p->mutex);
++    while (p->pending) SDL_CondWait(p->done, p->mutex);
++    SDL_UnlockMutex(p->mutex);
++    SDL_AtomicSet(&s_busy, 0);
++}
++#else
++int genesis_pool_workers(void) { return 0; }
++void genesis_pool_for(int count, int grain, GenesisPoolKernel kernel, void *context)
++{ if (kernel) run_serial(count, grain, kernel, context); }
++void genesis_pool_shutdown(void) { }
++void genesis_pool_configure(int workers) { (void)workers; }
++#endif
+diff --git a/runner/engine_pool.h b/runner/engine_pool.h
+new file mode 100644
+index 0000000..1b9831b
+--- /dev/null
++++ b/runner/engine_pool.h
+@@ -0,0 +1,36 @@
++/* Persistent host worker pool for data-parallel, host-only kernels.
++ *
++ * genesis_pool_for() splits [0,count) into fixed `grain`-sized chunks and runs
++ * them on the calling thread plus the pool's workers, returning only after
++ * every chunk finished (completion synchronizes all chunk writes with the
++ * caller). Chunks must be independent: a kernel may read inputs the caller
++ * keeps immutable for the duration of the call and write disjoint outputs. It
++ * must never touch guest state, SDL renderer state or anything another chunk
++ * writes. Results are therefore identical to the serial loop whatever the
++ * thread count or interleaving.
++ *
++ * The pool is created lazily by the first call on the owner thread. Its size
++ * comes from GENESIS_POOL_THREADS (0 disables it and every call runs serially
++ * on the caller); the default is min(3, cpus-1). A pool that cannot be created
++ * also degrades to the serial loop. Nested or concurrent calls from a second
++ * thread run serially on that thread instead of queueing. */
++#ifndef GENESIS_ENGINE_POOL_H
++#define GENESIS_ENGINE_POOL_H
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef void (*GenesisPoolKernel)(void *context, int begin, int end);
++
++/* Number of worker threads (excluding the caller); 0 when serial. */
++int genesis_pool_workers(void);
++void genesis_pool_for(int count, int grain, GenesisPoolKernel kernel, void *context);
++/* Joins and frees the workers; later calls recreate it. Owner thread only. */
++void genesis_pool_shutdown(void);
++/* Test hook: force a worker count before first use (-1 = environment). */
++void genesis_pool_configure(int workers);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
 diff --git a/runner/external/minicoro/minicoro.h b/runner/external/minicoro/minicoro.h
 index bb691a7..d58f700 100644
 --- a/runner/external/minicoro/minicoro.h
@@ -139,6 +1072,75 @@ index bb691a7..d58f700 100644
    ctx->lr = (void*)(_mco_wrap_main);
    ctx->sp = (void*)((size_t)stack_base + stack_size);
    return MCO_SUCCESS;
+diff --git a/runner/external/superzazu/z80.c b/runner/external/superzazu/z80.c
+index b2f58f7..0e20e1f 100644
+--- a/runner/external/superzazu/z80.c
++++ b/runner/external/superzazu/z80.c
+@@ -46,6 +46,7 @@ static const uint8_t cyc_ddfd[256] = {4, 4, 4, 4, 4, 4, 4, 4, 4, 15, 4, 4, 4, 4,
+ #define GET_BIT(n, val) (((val) >> (n)) & 1)
+ 
+ static inline uint8_t rb(z80* const z, uint16_t addr) {
++  if (z->fast_ram && addr < 0x4000) return z->fast_ram[addr & 0x1FFF];
+   return z->read_byte(z->userdata, addr);
+ }
+ 
+@@ -54,8 +55,7 @@ static inline void wb(z80* const z, uint16_t addr, uint8_t val) {
+ }
+ 
+ static inline uint16_t rw(z80* const z, uint16_t addr) {
+-  return (z->read_byte(z->userdata, addr + 1) << 8) |
+-         z->read_byte(z->userdata, addr);
++  return (rb(z, addr + 1) << 8) | rb(z, addr);
+ }
+ 
+ static inline void ww(z80* const z, uint16_t addr, uint16_t val) {
+@@ -148,12 +148,7 @@ static inline bool carry(int bit_no, uint16_t a, uint16_t b, bool cy) {
+ 
+ // returns the parity of byte: 0 if number of 1 bits in `val` is odd, else 1
+ static inline bool parity(uint8_t val) {
+-  uint8_t nb_one_bits = 0;
+-  for (int i = 0; i < 8; i++) {
+-    nb_one_bits += ((val >> i) & 1);
+-  }
+-
+-  return (nb_one_bits & 1) == 0;
++  return !__builtin_parity(val);
+ }
+ 
+ static void exec_opcode(z80* const z, uint8_t opcode);
+@@ -708,6 +703,7 @@ void z80_init(z80* const z) {
+   z->port_in = NULL;
+   z->port_out = NULL;
+   z->userdata = NULL;
++  z->fast_ram = NULL;
+ 
+   z->cyc = 0;
+ 
+@@ -771,7 +767,8 @@ static void execute_next(z80* const z) {
+ // executes the next instruction in memory + handles interrupts
+ void z80_step(z80* const z) {
+   execute_next(z);
+-  process_interrupts(z);
++  // process_interrupts is a no-op when all three latches are clear.
++  if (z->iff_delay | z->nmi_pending | z->int_pending) process_interrupts(z);
+ }
+ 
+ bool z80_step_no_interrupts(z80* const z) {
+diff --git a/runner/external/superzazu/z80.h b/runner/external/superzazu/z80.h
+index b7f3d6b..d46a74a 100644
+--- a/runner/external/superzazu/z80.h
++++ b/runner/external/superzazu/z80.h
+@@ -30,6 +30,10 @@ struct z80 {
+   bool iff1 : 1, iff2 : 1;
+   bool halted : 1;
+   bool int_pending : 1, nmi_pending : 1;
++  /* Optional host fast path: when set, reads of $0000-$3FFF return
++   * fast_ram[addr & 0x1FFF] without calling read_byte. Only for hosts whose
++   * read_byte maps that range to a side-effect-free 8 KiB mirrored RAM. */
++  const uint8_t *fast_ram;
+ };
+ 
+ void z80_init(z80* const z);
 diff --git a/runner/fiber_compat.c b/runner/fiber_compat.c
 index 891e3f8..7acb510 100644
 --- a/runner/fiber_compat.c
@@ -473,7 +1475,7 @@ index 88a0379..20bf84f 100644
  
  #endif /* RUNNER_GAMEPAD_H */
 diff --git a/runner/glue.c b/runner/glue.c
-index 9678eef..fccd2a7 100644
+index 9678eef..93ac15d 100644
 --- a/runner/glue.c
 +++ b/runner/glue.c
 @@ -25,7 +25,7 @@
@@ -560,7 +1562,42 @@ index 9678eef..fccd2a7 100644
  /* =========================================================================
   * Internal glue state
   * ========================================================================= */
-@@ -851,7 +861,7 @@ static int s_own_hint_latched = 0;
+@@ -412,6 +422,15 @@ uint32_t recomp_resolve_ram_trampoline(uint32_t addr)
+  * its depth-0 RTS (the generated caller performs the single pop), and an RTE
+  * body sets g_rte_pending and returns, exactly like generated RTE code.
+  * Cycle accounting runs per interpreted instruction. */
++static uint32_t *dyna_interp_stats_tab;
++static void dyna_interp_stats_dump(void)
++{
++    if (!dyna_interp_stats_tab) return;
++    for (uint32_t i = 0; i < 0x10000u; i++)
++        if (dyna_interp_stats_tab[i])
++            fprintf(stderr, "[INTERP-RAM] $%06X entries=%u\n", (unsigned)(RAM_BASE + i), dyna_interp_stats_tab[i]);
++}
++
+ int recomp_dispatch_ram_stub(uint32_t addr)
+ {
+     addr &= 0xFFFFFFu;
+@@ -420,6 +439,18 @@ int recomp_dispatch_ram_stub(uint32_t addr)
+ 
+     static uint32_t s_reported_addr;
+     uint32_t exit_pc = 0;
++    /* DYNA_INTERP_STATS=1: count RAM-code interpreter entries per address. */
++    {
++        static int s_stats = -1;
++        static uint32_t s_cnt[0x10000];
++        static int s_reg;
++        if (s_stats < 0) { const char *e = getenv("DYNA_INTERP_STATS"); s_stats = (e && *e == '1'); }
++        if (s_stats) {
++            s_cnt[(addr - RAM_BASE) & 0xFFFFu]++;
++            if (!s_reg) { s_reg = 1; atexit(dyna_interp_stats_dump); }
++            dyna_interp_stats_tab = s_cnt;
++        }
++    }
+     M68kiStatus st = m68k_interp_run_ram_handler(addr, &exit_pc);
+     if (st == M68KI_OK)
+         return 1;
+@@ -851,7 +882,7 @@ static int s_own_hint_latched = 0;
  
  static int latched_vint_unmasked(void)
  {
@@ -569,7 +1606,7 @@ index 9678eef..fccd2a7 100644
  }
  
  /* --- STAGE 1: interleaved interrupt delivery (behind GENESIS_INTERLEAVE_IRQ) --
-@@ -1020,6 +1030,14 @@ static void own_run_handler_interleaved(int level, GVDP *vdp)
+@@ -1020,6 +1051,14 @@ static void own_run_handler_interleaved(int level, GVDP *vdp)
  void glue_own_interrupt(int level, GVDP *vdp)
  {
      if (!s_game_running) return;
@@ -584,7 +1621,7 @@ index 9678eef..fccd2a7 100644
      if(s_native_pc_scope && s_native_instruction_open) {
          if(level==6)s_own_vint_latched=1;
          if(level==4)s_own_hint_latched=1;
-@@ -1089,7 +1107,13 @@ void glue_own_interrupt(int level, GVDP *vdp)
+@@ -1089,7 +1128,13 @@ void glue_own_interrupt(int level, GVDP *vdp)
          M68KState saved = g_cpu;
          int saved_split_sp_popped = recomp_interrupt_context_enter();
          for (int i = 0; i < 256; i++) save[i] = g_ram[(byteoff + i) & 0xFFFFu];
@@ -599,7 +1636,7 @@ index 9678eef..fccd2a7 100644
          s_in_vblank_service = 1;
          /* Same audio-stamp re-base as own_deliver_vint: H-int handler chip
           * writes stamp at the delivery raster, not the parked counter. */
-@@ -1098,6 +1122,7 @@ void glue_own_interrupt(int level, GVDP *vdp)
+@@ -1098,6 +1143,7 @@ void glue_own_interrupt(int level, GVDP *vdp)
          g_rte_pending = 0; g_rte_pending_ptr = &s_rte_dummy; g_rte_pending = 0;
          /* H-int handler cycles owe raster time too (same rule as V-int). */
          uint32_t cyc_before = g_audio_cycle_counter;
@@ -607,7 +1644,7 @@ index 9678eef..fccd2a7 100644
          if (genesis_force_interp()) {
              /* Interpret the H-int handler body from the level-4 autovector. */
              m68k_interp_run_handler(m68k_read32(0x70) & 0xFFFFFFu);
-@@ -1109,8 +1134,15 @@ void glue_own_interrupt(int level, GVDP *vdp)
+@@ -1109,8 +1155,15 @@ void glue_own_interrupt(int level, GVDP *vdp)
          g_rte_pending_ptr = &s_rte_real; g_rte_pending = 0;
          g_68k_stamp_rebase = saved_rebase;
          s_in_vblank_service = 0;
@@ -624,7 +1661,7 @@ index 9678eef..fccd2a7 100644
          recomp_interrupt_context_leave(saved_split_sp_popped);
      }
  }
-@@ -1122,6 +1154,7 @@ void glue_own_interrupt(int level, GVDP *vdp)
+@@ -1122,6 +1175,7 @@ void glue_own_interrupt(int level, GVDP *vdp)
   * yields exactly one V-int when unmasked, same as hardware/clownmdemu). */
  int glue_own_vint_service_latched(GVDP *vdp)
  {
@@ -632,7 +1669,7 @@ index 9678eef..fccd2a7 100644
      if (!s_own_vint_latched || !s_game_running) return 0;
      if(s_native_pc_scope && s_native_instruction_open)return 0;
      /* Deliver as soon as the mask drops; do NOT hold behind outstanding raster
-@@ -1138,6 +1171,7 @@ int glue_own_vint_service_latched(GVDP *vdp)
+@@ -1138,6 +1192,7 @@ int glue_own_vint_service_latched(GVDP *vdp)
   * Multiple expiries coalesce into the same asserted request. */
  int glue_own_hint_service_latched(GVDP *vdp)
  {
@@ -640,10 +1677,17 @@ index 9678eef..fccd2a7 100644
      if(s_native_pc_scope && s_native_instruction_open)return 0;
      if (!s_own_hint_latched || !s_game_running || s_irq_in_progress || s_pending_irq ||
          !(vdp->reg[0]&16) || ((g_cpu.SR>>8)&7)>=4) return 0;
-@@ -1146,6 +1180,17 @@ int glue_own_hint_service_latched(GVDP *vdp)
+@@ -1146,6 +1201,24 @@ int glue_own_hint_service_latched(GVDP *vdp)
  }
  int glue_cosim_hint_latched(void) { return s_own_hint_latched; }
  
++/* Same rule as genesis_native_pending_interrupt for the live g_cpu.SR. */
++static int native_latched_deliverable(void)
++{
++    if (!s_own_vint_latched && !s_own_hint_latched) return 0;
++    return native_interrupt_pending_level(s_own_vint_latched,s_own_hint_latched,
++        g_cpu.SR,(g_machine.vdp.reg[0]&16)!=0) != 0;
++}
 +unsigned genesis_native_pending_interrupt(void)
 +{
 +    if(!s_native_full_program||!s_game_running)return 0;
@@ -658,7 +1702,7 @@ index 9678eef..fccd2a7 100644
  int genesis_interruptible_native(uint32_t entry,GenesisNativeInstruction step,void *user)
  {
      if(s_native_pc_scope || !step)return 0;
-@@ -1186,6 +1231,77 @@ int genesis_interruptible_native(uint32_t entry,GenesisNativeInstruction step,vo
+@@ -1186,6 +1259,111 @@ int genesis_interruptible_native(uint32_t entry,GenesisNativeInstruction step,vo
      abort();
  }
  
@@ -686,8 +1730,11 @@ index 9678eef..fccd2a7 100644
 +#else
 +    /* Complete polling iterations must fit before any scheduler, interrupt,
 +     * spin-yield or watchdog boundary. */
++    /* A latched request that the current mask blocks is not taken at any of
++     * the skipped boundaries either (full-program delivery happens only in
++     * the caller's pending-level check), so only a deliverable one stops us. */
 +    if (!s_native_full_program || !s_interleave_active || s_in_vblank_service ||
-+        s_own_vint_latched || s_own_hint_latched || s_main_cpu_divisor > 1 ||
++        native_latched_deliverable() || s_main_cpu_divisor > 1 ||
 +        s_watchdog_counter >= WATCHDOG_LIMIT - GENESIS_POLL_MAX_ITERATIONS)
 +        return 0;
 +    unsigned spin_left=GENESIS_POLL_MAX_ITERATIONS;
@@ -703,6 +1750,37 @@ index 9678eef..fccd2a7 100644
 +            return count;
 +    }
 +    return 0;
++#endif
++}
++
++static int s_chain_inline_budget = -1;
++int genesis_native_chain_advance(unsigned cycles)
++{
++    if (s_chain_inline_budget < 0) { const char *e = getenv("DYNA_CHAIN_INLINE_BUDGET"); s_chain_inline_budget = e && e[0] == '1'; }
++#ifdef GENESIS_COSIM
++    (void)cycles;
++    return 0;
++#else
++    if (!s_native_full_program || native_latched_deliverable() ||
++        s_main_cpu_divisor > 1 || !cycles || cycles > 65535u) return 0;
++    uint32_t now = g_audio_cycle_counter + cycles;
++    if (s_interleave_active && !s_in_vblank_service) {
++        uint32_t elapsed = now > s_budget_cyc_seen ? now - s_budget_cyc_seen : 0;
++        if (s_cycle_budget <= 0 || elapsed >= (uint32_t)s_cycle_budget) return 0;
++    }
++    ++g_native_insn_count;
++    g_cycle_accumulator += cycles;
++    g_audio_cycle_counter = now;
++    if (!s_chain_inline_budget) { check_cycle_budget(); return 1; }
++    /* Exact expansion of check_cycle_budget() for this state: divisor is 1
++     * (checked above), no yield (elapsed < budget, so budget stays > 0) and
++     * latched_vint_unmasked() is 0 because s_native_full_program is set. */
++    if (s_interleave_active && !s_in_vblank_service) {
++        s_main_cpu_stalls = 0;
++        if (now > s_budget_cyc_seen) s_cycle_budget -= (int32_t)(now - s_budget_cyc_seen);
++        s_budget_cyc_seen = now;
++    } else check_cycle_budget();
++    return 1;
 +#endif
 +}
 +
@@ -736,7 +1814,7 @@ index 9678eef..fccd2a7 100644
  /* Non-clearing read of the masked-V-int latch for full-state hashing
   * (glue_own_vint_service_latched() would consume it — must not, during a
   * side-effect-free snapshot). */
-@@ -1634,7 +1750,7 @@ void glue_restart_game_fiber(uint32_t resume_pc)
+@@ -1634,7 +1812,7 @@ void glue_restart_game_fiber(uint32_t resume_pc)
  
      s_game_running = 0;
      s_game_yielded_vblank = 0;
@@ -745,7 +1823,7 @@ index 9678eef..fccd2a7 100644
  #if SONIC_REVERSE_DEBUG
      s_game_yielded_break = 0;
  #endif
-@@ -1735,10 +1851,6 @@ static inline void audio_detour_write(uint32_t byte_addr, uint8_t value)
+@@ -1735,10 +1913,6 @@ static inline void audio_detour_write(uint32_t byte_addr, uint8_t value)
   * Set high enough to clear normal data-shuffling loops, low enough
   * to react before the watchdog kills us.
   */
@@ -756,7 +1834,7 @@ index 9678eef..fccd2a7 100644
  static inline void spin_check(uint32_t byte_addr, int is_write)
  {
      if (is_write || s_in_vblank_service) {
-@@ -1772,7 +1884,7 @@ static inline void spin_check(uint32_t byte_addr, int is_write)
+@@ -1772,7 +1946,7 @@ static inline void spin_check(uint32_t byte_addr, int is_write)
  uint16_t m68k_read16(uint32_t byte_addr)
  {
      byte_addr &= 0xFFFFFFu;
@@ -765,7 +1843,7 @@ index 9678eef..fccd2a7 100644
      bus_ring_push(byte_addr, 1);
      if (byte_addr == 0xA11100u) {
          uint16_t ack = gbus_read16(&g_machine.bus, byte_addr);
-@@ -1799,7 +1911,7 @@ static int      s_z80poll_streak    = 0;
+@@ -1799,7 +1973,7 @@ static int      s_z80poll_streak    = 0;
  uint8_t m68k_read8(uint32_t byte_addr)
  {
      byte_addr &= 0xFFFFFFu;
@@ -774,7 +1852,7 @@ index 9678eef..fccd2a7 100644
      bus_ring_push(byte_addr, 0);
      /* This bus model grants BUSREQ synchronously in gbus_write16. Latch
       * its acknowledgement before any scheduler yield. Unconditionally
-@@ -1871,7 +1983,7 @@ uint8_t m68k_read8(uint32_t byte_addr)
+@@ -1871,7 +2045,7 @@ uint8_t m68k_read8(uint32_t byte_addr)
  uint32_t m68k_read32(uint32_t byte_addr)
  {
      byte_addr &= 0xFFFFFFu;
@@ -783,7 +1861,7 @@ index 9678eef..fccd2a7 100644
      bus_ring_push(byte_addr, 2);
      spin_check(byte_addr, 0);
      /* Bump once for the whole 32-bit op — both halves at same cycle.
-@@ -1885,7 +1997,7 @@ uint32_t m68k_read32(uint32_t byte_addr)
+@@ -1885,7 +2059,7 @@ uint32_t m68k_read32(uint32_t byte_addr)
  void m68k_write16(uint32_t byte_addr, uint16_t val)
  {
      byte_addr &= 0xFFFFFFu;
@@ -792,7 +1870,7 @@ index 9678eef..fccd2a7 100644
      bus_ring_push(byte_addr, 4);
      /* 16-bit FM writes land one byte per port per cycle on hardware. The
       * YM2612 only takes 8-bit data; SMPS always uses 8-bit writes. Be
-@@ -1903,7 +2015,7 @@ void m68k_write16(uint32_t byte_addr, uint16_t val)
+@@ -1903,7 +2077,7 @@ void m68k_write16(uint32_t byte_addr, uint16_t val)
  void m68k_write8(uint32_t byte_addr, uint8_t val)
  {
      byte_addr &= 0xFFFFFFu;
@@ -801,7 +1879,7 @@ index 9678eef..fccd2a7 100644
      bus_ring_push(byte_addr, 3);
      audio_detour_write(byte_addr, val);
      if (s_io_log_enabled && byte_addr >= 0xA10000u && byte_addr <= 0xA1001Fu) {
-@@ -1922,7 +2034,7 @@ void m68k_write8(uint32_t byte_addr, uint8_t val)
+@@ -1922,7 +2096,7 @@ void m68k_write8(uint32_t byte_addr, uint8_t val)
  void m68k_write32(uint32_t byte_addr, uint32_t val)
  {
      byte_addr &= 0xFFFFFFu;
@@ -810,7 +1888,7 @@ index 9678eef..fccd2a7 100644
      bus_ring_push(byte_addr, 5);
      /* 32-bit write = two consecutive 16-bit writes. Only matters for FM
       * bus; SMPS never uses 32-bit to write FM regs so this is defensive
-@@ -2562,7 +2674,7 @@ typedef struct GlueRbSched {
+@@ -2562,7 +2736,7 @@ typedef struct GlueRbSched {
       * _STATICS probe on Sonic 3 (2026-09-25): omitting it forked the replay
       * in cpu/sched/ram at step 1 in 5 of 149 probe passes. */
      int32_t  split_sp_popped;
@@ -819,7 +1897,7 @@ index 9678eef..fccd2a7 100644
  } GlueRbSched;
  
  size_t glue_rb_sched_save(void *dst, size_t cap)
-@@ -2619,6 +2731,7 @@ size_t glue_rb_sched_save(void *dst, size_t cap)
+@@ -2619,6 +2793,7 @@ size_t glue_rb_sched_save(void *dst, size_t cap)
      s.native_pc_scope=s_native_pc_scope;
      s.native_instruction_open=s_native_instruction_open;
      s.native_vblank_completed=s_native_vblank_completed;
@@ -827,7 +1905,7 @@ index 9678eef..fccd2a7 100644
      memcpy(dst, &s, sizeof s);
      return sizeof s;
  }
-@@ -2630,7 +2743,8 @@ int glue_rb_sched_load(const void *src, size_t len)
+@@ -2630,7 +2805,8 @@ int glue_rb_sched_load(const void *src, size_t len)
      memcpy(&s, src, sizeof s);
      if(s.native_pc_scope<0 || s.native_pc_scope>1 ||
         s.native_instruction_open<0 || s.native_instruction_open>s.native_pc_scope ||
@@ -837,7 +1915,7 @@ index 9678eef..fccd2a7 100644
      g_frame_count               = s.frame_count;
      g_cycle_accumulator         = s.cycle_accumulator;
      g_vblank_threshold          = s.vblank_threshold;
-@@ -2679,6 +2793,7 @@ int glue_rb_sched_load(const void *src, size_t len)
+@@ -2679,6 +2855,7 @@ int glue_rb_sched_load(const void *src, size_t len)
      s_native_pc_scope=s.native_pc_scope;
      s_native_instruction_open=s.native_instruction_open;
      s_native_vblank_completed=s.native_vblank_completed;
@@ -1237,8 +2315,60 @@ index c1e5399..2a98c68 100644
  bool input_script_player_used(int player);
  
  /* True iff the script ran an EXIT directive. The caller should
+diff --git a/runner/local_states.c b/runner/local_states.c
+index b8e4e2b..a8a9f07 100644
+--- a/runner/local_states.c
++++ b/runner/local_states.c
+@@ -38,6 +38,7 @@ static int s_depth, s_interval, s_count, s_head, s_cadence, s_mode, s_selected;
+ static uint32_t s_tick;
+ static char s_dir[512];
+ static uint32_t s_live_thumb[THUMB_W * THUMB_H];
++static int s_live_valid;
+ static uint32_t s_panel[PANEL_W * PANEL_H];
+ static uint32_t s_slot_thumb[SLOT_COUNT][THUMB_W * THUMB_H];
+ static int s_slot_has_thumb[SLOT_COUNT], s_slot_exists[SLOT_COUNT];
+@@ -189,13 +190,32 @@ void genesis_local_states_note_frame(const uint32_t *pixels, int stride,
+ {
+     if (!pixels || stride < width || width <= 0 || height <= 0 || s_mode)
+         return;
+-    int tw=THUMB_W,th=(int)((int64_t)height*tw/width);
+-    if(th>THUMB_H){th=THUMB_H;tw=(int)((int64_t)width*th/height);}
+-    if(tw<1)tw=1;if(th<1)th=1;
+-    for(int i=0;i<THUMB_W*THUMB_H;++i)s_live_thumb[i]=0xFF000000u;
+-    for(int y=0;y<th;++y)for(int x=0;x<tw;++x)
+-        s_live_thumb[(y+(THUMB_H-th)/2)*THUMB_W+x+(THUMB_W-tw)/2]=
+-            pixels[(size_t)(y*height/th)*(size_t)stride+x*width/tw]|0xFF000000u;
++    /* The geometry rarely changes: keep the sample maps, and clear the
++     * letterbox only when it does. Same pixels as dividing per sample. */
++    static int map_stride=-1,map_width=-1,map_height=-1,map_tw,map_th;
++    static int map_x[THUMB_W];
++    static size_t map_row[THUMB_H];
++    if(stride!=map_stride||width!=map_width||height!=map_height){
++        int tw=THUMB_W,th=(int)((int64_t)height*tw/width);
++        if(th>THUMB_H){th=THUMB_H;tw=(int)((int64_t)width*th/height);}
++        if(tw<1)tw=1;if(th<1)th=1;
++        for(int x=0;x<tw;++x)map_x[x]=x*width/tw;
++        for(int y=0;y<th;++y)map_row[y]=(size_t)(y*height/th)*(size_t)stride;
++        for(int i=0;i<THUMB_W*THUMB_H;++i)s_live_thumb[i]=0xFF000000u;
++        s_live_valid=0;map_stride=stride;map_width=width;map_height=height;map_tw=tw;map_th=th;
++    }
++    /* Optional (off by default): refresh the UI-only live thumbnail every Nth
++     * frame, and always on a rewind capture frame. Never guest state. */
++    static int thumb_div=-1,thumb_phase=0;
++    if(thumb_div<0){const char *e=getenv("GENESISRECOMP_THUMB_EVERY");thumb_div=e&&*e?atoi(e):1;if(thumb_div<1)thumb_div=1;}
++    int capture_now=s_ring && s_cadence+1>=s_interval;
++    if(thumb_div>1 && !capture_now && s_live_valid && ++thumb_phase<thumb_div){}
++    else{thumb_phase=0;s_live_valid=1;
++    for(int y=0;y<map_th;++y){
++        const uint32_t *src=pixels+map_row[y];
++        uint32_t *dst=s_live_thumb+(y+(THUMB_H-map_th)/2)*THUMB_W+(THUMB_W-map_tw)/2;
++        for(int x=0;x<map_tw;++x)dst[x]=src[map_x[x]]|0xFF000000u;
++    }}
+     if (!s_ring || ++s_cadence < s_interval) return;
+     s_cadence = 0;
+     const GameVideo *video=g_game_spec.video;
 diff --git a/runner/main.c b/runner/main.c
-index df30a08..0db8b10 100644
+index df30a08..d18a888 100644
 --- a/runner/main.c
 +++ b/runner/main.c
 @@ -1,3 +1,4 @@
@@ -1735,7 +2865,42 @@ index df30a08..0db8b10 100644
      if (ok)
          fprintf(stderr, "[SCREENSHOT] wrote %s\n", resolved);
      else
-@@ -2153,6 +2396,17 @@ static int live_post_drain(void *ctx)
+@@ -2131,9 +2374,34 @@ static int rdb_post_drain(void *ctx)
+ 
+ /* Post-drain, live tick: pre-resample capture and observability over the
+  * tick's audio, then the reverse-debug park. */
++/* GENESIS_AUDIO_ASYNC: the drained samples are still being synthesized on the
++ * audio worker here. Keep the guest-derived observation keys now and ingest
++ * the samples where the frame's audio is flushed, after presentation. */
++static int s_obs_pending;
++static uint32_t s_obs_frame, s_obs_runcount;
++static uint8_t s_obs_mode;
++static void deferred_audio_observe(void)
++{
++    if (!s_obs_pending) return;
++    s_obs_pending = 0;
++    audio_mixer_join();
++    dump_predrc(s_fm_accum, s_fm_count, s_psg_accum, s_psg_count);
++    audio_obs_ingest_fm ((const int16_t *)s_fm_accum,  s_fm_count);
++    audio_obs_ingest_psg((const int16_t *)s_psg_accum, s_psg_count);
++    audio_obs_tick_frame(s_obs_frame, s_obs_runcount, s_obs_mode);
++}
+ static int live_post_drain(void *ctx)
+ {
+     (void)ctx;
++    if (audio_mixer_async_enabled()) {
++        s_obs_frame = g_frame_count;
++        s_obs_runcount = g_game_layout.vint_runcount_addr
++                             ? glue_peek32(g_game_layout.vint_runcount_addr) : 0u;
++        s_obs_mode = g_game_layout.game_mode_addr
++                             ? glue_peek8(g_game_layout.game_mode_addr) : 0u;
++        s_obs_pending = 1;
++        return rdb_post_drain(NULL);
++    }
+     /* Tier-3: deterministic pre-resample mixer capture (env-gated). */
+     dump_predrc(s_fm_accum, s_fm_count, s_psg_accum, s_psg_count);
+     /* Observability runs regardless â€” we want to detect boops in
+@@ -2153,6 +2421,17 @@ static int live_post_drain(void *ctx)
   * soft return to a netplay waiting room (soft_return = 1). Returns the
   * launcher's result: 0 PLAY, 1 closed, 2 unavailable. On PLAY a netplay launch
   * is folded into *netplay_config_v (a GenesisNetplayConfig). */
@@ -1753,7 +2918,7 @@ index df30a08..0db8b10 100644
  static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char *picked,
                                 size_t picked_cap, const char **rom_path_io,
                                 const char *settings_ini, const char *rom_cfg_path,
-@@ -2189,6 +2443,9 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2189,6 +2468,9 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
          for (int p = 0; p < INPUT_MAX_PLAYERS; p++) {
              int dev = g_input_map.p[p].device;
              ls.player_src[p] = (dev == INPUT_DEV_NONE)    ? 0
@@ -1763,7 +2928,7 @@ index df30a08..0db8b10 100644
                               : (dev & INPUT_DEV_KEYBOARD) ? 1 : 2;
              ls.pad_mode[p]   = (g_input_map.p[p].pad_type == PAD_6BUTTON) ? 1 : 0;
              ls.deadzone[p]   = g_input_map.p[p].deadzone_pct;
-@@ -2197,7 +2454,20 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2197,7 +2479,20 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
          RecompLauncherCGameInfo gi;
          memset(&gi, 0, sizeof gi);
          gi.name                 = g_game_spec.display_name;
@@ -1785,7 +2950,7 @@ index df30a08..0db8b10 100644
          gi.expected_crc         = g_game_spec.expected_rom_crc32;
          gi.has_expected_crc     = g_game_spec.expected_rom_crc32 != 0;
  #ifdef RECOMP_LAUNCHER_HAS_ROM_REVISIONS
-@@ -2237,7 +2507,12 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2237,7 +2532,12 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
          gi.num_players = g_game_spec.logical_players ? (int)g_game_spec.logical_players : 2;
          if (gi.num_players > INPUT_MAX_PLAYERS) gi.num_players = INPUT_MAX_PLAYERS;
          gi.platform             = "SEGA GENESIS";  /* infers the genesis profile */
@@ -1799,7 +2964,7 @@ index df30a08..0db8b10 100644
          gi.rom_noun             = "ROM";
  #ifdef RECOMP_LAUNCHER_HAS_ROM_PATTERNS
          /* Steam's unheadered Mega Drive images use .68K. The picker only
-@@ -2259,6 +2534,8 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2259,6 +2559,8 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
          /* Point the launcher's bind bridge at the engine's OWN
           * settings.ini (not a separate keybinds.ini) so key/pad
           * rebinds land where app_config_load() reads them. */
@@ -1808,7 +2973,7 @@ index df30a08..0db8b10 100644
          gi.keybinds_path        = settings_ini;
          /* SRAM panel: the engine names its battery file
           * <rom-basename>.srm next to the exe (runner_sram_init_and_load,
-@@ -2312,7 +2589,7 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2312,7 +2614,7 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
                  fprintf(stderr, "genesis_netplay: launch refused\n");
      #endif
          }
@@ -1817,7 +2982,7 @@ index df30a08..0db8b10 100644
              /* Ordering matters. Re-load settings.ini FIRST so the
               * key/pad rebinds the launcher just wrote reach
               * g_input_map; THEN copy this session's display/audio +
-@@ -2320,6 +2597,7 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2320,6 +2622,7 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
               * of it together (app_config_save writes g_input_map too). */
              app_config_reload_preserving_mods(settings_ini);
              g_app_config.window_scale     = ls.window_scale;
@@ -1825,7 +2990,7 @@ index df30a08..0db8b10 100644
              g_app_config.fullscreen       = ls.fullscreen;
              g_app_config.linear_filter    = ls.linear_filter;
              g_app_config.widescreen       = ls.widescreen;
-@@ -2338,12 +2616,11 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
+@@ -2338,12 +2641,11 @@ static int run_recomp_launcher(const char *ltitle, const char *initial_rom, char
  #endif
              for (int p = 0; p < gi.num_players; p++) {
                  int src = ls.player_src[p];
@@ -1843,7 +3008,7 @@ index df30a08..0db8b10 100644
                                                  : (src == 2) ? INPUT_DEV_GAMEPAD
                                                  : INPUT_DEV_NONE;
                  g_input_map.p[p].pad_type     = (ls.pad_mode[p] == 1) ? PAD_6BUTTON : PAD_3BUTTON;
-@@ -2484,15 +2761,19 @@ static void replay_view(GenesisReplayView *v,int apply)
+@@ -2484,15 +2786,19 @@ static void replay_view(GenesisReplayView *v,int apply)
  
  int main(int argc, char *argv[])
  {
@@ -1869,7 +3034,7 @@ index df30a08..0db8b10 100644
      input_map_init_defaults();   /* today's mapping; app_config_load may override */
  #if GENESIS_HAS_RECOMP_NET
      GenesisNetplayConfig netplay_config;
-@@ -2524,6 +2805,8 @@ int main(int argc, char *argv[])
+@@ -2524,6 +2830,8 @@ int main(int argc, char *argv[])
       * set), --no-launcher / GENESIS_NO_LAUNCHER forces it off (headless). */
      int force_launcher = 0;
      int no_launcher    = 0;
@@ -1878,7 +3043,7 @@ index df30a08..0db8b10 100644
      const char *custom_video_cli = NULL;
  
      /* --- Paced-native spike (option 2) ---
-@@ -2612,6 +2895,17 @@ int main(int argc, char *argv[])
+@@ -2612,6 +2920,17 @@ int main(int argc, char *argv[])
              force_launcher = 1;
          } else if (strcmp(argv[i], "--replay-diagnostic") == 0 && i+1<argc) {
              replay_path=argv[++i];no_launcher=1;
@@ -1896,7 +3061,7 @@ index df30a08..0db8b10 100644
          } else if (strcmp(argv[i], "--no-launcher") == 0) {
              no_launcher = 1;
          } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-@@ -2697,7 +2991,7 @@ int main(int argc, char *argv[])
+@@ -2697,7 +3016,7 @@ int main(int argc, char *argv[])
  
      if(replay_path) {
          s_replay_boot_path=replay_path;
@@ -1905,7 +3070,7 @@ index df30a08..0db8b10 100644
  #if GENESIS_HAS_RECOMP_NET
          if(netplay_config.enabled) {fprintf(stderr,"Diagnostic playback is offline only\n");return 1;}
  #endif
-@@ -2724,6 +3018,7 @@ int main(int argc, char *argv[])
+@@ -2724,6 +3043,7 @@ int main(int argc, char *argv[])
      app_config_defaults();
      app_config_load(settings_ini);   /* also seeds g_input_map controller bindings */
      if (g_game_spec.load_settings) g_game_spec.load_settings(settings_ini);
@@ -1913,7 +3078,7 @@ index df30a08..0db8b10 100644
  #if GENESIS_HAS_RECOMP_NET && RECOMP_LAUNCHER
      {
          /* Content identity for the lobby: the ROM's SHA-256, when a ROM is
-@@ -2826,6 +3121,7 @@ int main(int argc, char *argv[])
+@@ -2826,6 +3146,7 @@ int main(int argc, char *argv[])
      }
  
      if (!rom_path) {
@@ -1921,7 +3086,7 @@ index df30a08..0db8b10 100644
  #ifdef _WIN32
          static char picked_path[512] = {0};
          {
-@@ -2929,8 +3225,9 @@ int main(int argc, char *argv[])
+@@ -2929,8 +3250,9 @@ int main(int argc, char *argv[])
      cc_u32l rom_words = 0;
      uint8_t *rom_raw  = NULL;
      cc_u32l rom_raw_len = 0;
@@ -1933,7 +3098,7 @@ index df30a08..0db8b10 100644
  
      /* Recompiled code is tied to one exact ROM layout. A same-size regional
       * variant can boot far enough to look plausible while executing the wrong
-@@ -2944,12 +3241,14 @@ int main(int argc, char *argv[])
+@@ -2944,12 +3266,14 @@ int main(int argc, char *argv[])
                  g_game_spec.display_name ? g_game_spec.display_name : "game",
                  (unsigned)rom_raw_len,
                  (unsigned)g_game_spec.expected_rom_size);
@@ -1950,7 +3115,7 @@ index df30a08..0db8b10 100644
          int accepted = actual_crc == g_game_spec.expected_rom_crc32;
          if (!accepted && g_game_spec.rom_aliases &&
              g_game_spec.expected_rom_size && rom_raw_len == g_game_spec.expected_rom_size) {
-@@ -2971,7 +3270,7 @@ int main(int argc, char *argv[])
+@@ -2971,7 +3295,7 @@ int main(int argc, char *argv[])
                      (unsigned)g_game_spec.expected_rom_crc32);
              free(rom_buf);
              free(rom_raw);
@@ -1959,7 +3124,7 @@ index df30a08..0db8b10 100644
          }
      }
  
-@@ -2984,7 +3283,7 @@ int main(int argc, char *argv[])
+@@ -2984,7 +3308,7 @@ int main(int argc, char *argv[])
  #endif
          if(!genesis_replay_mods(p,replay_path)) {fprintf(stderr,"[feedback-replay] cannot restore recorded mods\n");return 1;}
      }
@@ -1968,7 +3133,7 @@ index df30a08..0db8b10 100644
      /* --- Load input script (if requested) before the SDL window opens
       * so any parse error fails fast without a flash of black window. */
      if (input_script_path) input_script_load(input_script_path);
-@@ -3055,14 +3354,17 @@ int main(int argc, char *argv[])
+@@ -3055,14 +3379,17 @@ int main(int argc, char *argv[])
       * Adaptive mode then has a 16:9 window to follow on the first frame. */
      int win_scale = g_app_config.window_scale;
      if (win_scale < 1) win_scale = 1; else if (win_scale > 8) win_scale = 8;
@@ -1987,7 +3152,7 @@ index df30a08..0db8b10 100644
      /* Scripted launcher tests must stay hidden after the handoff to gameplay. */
      int test_hidden = getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN");
      Uint32 win_flags = ((benchmark_frames || test_hidden) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN)
-@@ -3106,7 +3408,9 @@ int main(int argc, char *argv[])
+@@ -3106,7 +3433,9 @@ int main(int argc, char *argv[])
       * two simply settle on whichever is slower. Fall back to no-vsync if the
       * driver can't provide it. */
      Uint32 renderer_flags = SDL_RENDERER_ACCELERATED;
@@ -1998,7 +3163,7 @@ index df30a08..0db8b10 100644
          renderer_flags |= SDL_RENDERER_PRESENTVSYNC;
      SDL_Renderer *renderer = genesis_hd_create_renderer(window,renderer_flags,s_hd_scale);
      if (!renderer) {
-@@ -3118,7 +3422,7 @@ int main(int argc, char *argv[])
+@@ -3118,7 +3447,7 @@ int main(int argc, char *argv[])
      }
      /* Some SDL software drivers enable vsync independently of creation flags.
       * An explicitly uncapped qualification must disable that driver pacing. */
@@ -2007,7 +3172,14 @@ index df30a08..0db8b10 100644
          (void)SDL_RenderSetVSync(renderer, 0);
      {
          SDL_RendererInfo ri;
-@@ -3131,6 +3435,14 @@ int main(int argc, char *argv[])
+@@ -3128,9 +3457,21 @@ int main(int argc, char *argv[])
+                 benchmark_frames ? "GENESISRECOMP_BENCHMARK_RENDERER" : "[VIDEO] renderer",
+                 ri.name ? ri.name : "(unknown)",
+                 (ri.flags & SDL_RENDERER_PRESENTVSYNC) != 0);
++        SDL_DisplayMode mode;
++        if (SDL_GetCurrentDisplayMode(0, &mode) == 0)
++            fprintf(stderr, "[VIDEO] display mode %dx%d refresh=%d Hz\n",
++                    mode.w, mode.h, mode.refresh_rate);
      }
      update_render_logical_size(renderer);
  
@@ -2022,7 +3194,7 @@ index df30a08..0db8b10 100644
      SDL_Texture *texture = SDL_CreateTexture(
          renderer,
          SDL_PIXELFORMAT_ARGB8888,
-@@ -3176,7 +3488,17 @@ int main(int argc, char *argv[])
+@@ -3176,7 +3517,17 @@ int main(int argc, char *argv[])
          s_runtime_ui.window = window; s_runtime_ui.renderer = renderer; s_runtime_ui.texture = texture;
          s_runtime_ui.view_mode = s_ws_user_on ? RECOMP_RUNTIME_UI_VIEW_FIXED_16_9 : RECOMP_RUNTIME_UI_VIEW_NATIVE;
          if (game_video_viewport_enabled(g_game_spec.video)) s_runtime_ui.view_mode = RECOMP_RUNTIME_UI_VIEW_ADAPTIVE;
@@ -2041,7 +3213,7 @@ index df30a08..0db8b10 100644
          cfg.menu.callbacks.context = &s_runtime_ui; cfg.menu.callbacks.get_value = runtime_ui_get;
          cfg.menu.callbacks.set_value = runtime_ui_set; cfg.menu.callbacks.run_action = runtime_ui_action;
          cfg.menu.callbacks.save = runtime_ui_save;
-@@ -3190,7 +3512,7 @@ int main(int argc, char *argv[])
+@@ -3190,7 +3541,7 @@ int main(int argc, char *argv[])
              cfg.features &= ~RECOMP_RUNTIME_UI_STANDARD_VIEW_MODE;
          }
          {
@@ -2050,7 +3222,7 @@ index df30a08..0db8b10 100644
              if (game_video_has_viewport(g_game_spec.video)) {
                  memcpy(items,s_video_mod_items,sizeof s_video_mod_items); count=2;
              }
-@@ -3201,6 +3523,14 @@ int main(int argc, char *argv[])
+@@ -3201,6 +3552,14 @@ int main(int argc, char *argv[])
              if (!g_game_spec.state_unavailable_reason || !g_game_spec.state_unavailable_reason()) {
                  memcpy(items+count,s_quickstate_items,sizeof s_quickstate_items);count+=3;
              }
@@ -2065,7 +3237,7 @@ index df30a08..0db8b10 100644
              cfg.extra_items=items;cfg.extra_item_count=count;
          }
          s_runtime_ui.ui = recomp_runtime_ui_create_standard(&cfg);
-@@ -3317,13 +3647,17 @@ int main(int argc, char *argv[])
+@@ -3317,13 +3676,17 @@ int main(int argc, char *argv[])
      /* --target-fps wins over debug.ini, which wins over default 59.94. */
      double target_fps = (target_fps_cli > 0.0)     ? target_fps_cli :
                          (target_fps_from_ini > 0.0) ? target_fps_from_ini :
@@ -2084,7 +3256,7 @@ index df30a08..0db8b10 100644
  
  #ifdef GENESIS_COSIM
      /* Differential co-simulation: bring up the lockstep TCP server + checkpoint
-@@ -3345,7 +3679,7 @@ int main(int argc, char *argv[])
+@@ -3345,7 +3708,7 @@ int main(int argc, char *argv[])
       * tables fix made the per-instruction cycle counts exact). */
      {
          const char *chosen = pacing_cli ? pacing_cli :
@@ -2093,7 +3265,7 @@ index df30a08..0db8b10 100644
          if (chosen) {
              if (strcmp(chosen, "accurate") == 0)
                  g_pacing_mode = GLUE_PACING_CYCLE_ACCURATE;
-@@ -3534,18 +3868,30 @@ session_begin:;
+@@ -3534,18 +3897,44 @@ session_begin:;
      audio_set_playback_enabled(!turbo && !cmd_server_is_paused());
      uint32_t frame_num = 0;
      HostTiming host_timing = {0};
@@ -2116,6 +3288,20 @@ index df30a08..0db8b10 100644
      uint32_t *interpolation_image=NULL;size_t interpolation_capacity=0;
      uint64_t presentation_count=0,interpolation_count=0;
      int presentation_vsync=-1;
++    /* Panels whose swap blocks until the next refresh (GA36 DSI: one mode at
++     * ~55 Hz, page flip waited even with vsync off) cap the guest at the panel
++     * rate. GENESIS_PRESENT_DROP=1 keeps the guest clock: a frame that is late
++     * against its deadline is simulated and mixed but not presented (at most
++     * two in a row); uncapped runs present at most once per refresh. */
++    const char *present_drop_env=getenv("GENESIS_PRESENT_DROP");
++    const int present_drop=present_drop_env && *present_drop_env=='1';
++    uint64_t present_dropped=0;unsigned present_drop_run=0;
++    Uint64 present_last_return=0,present_refresh_ticks=0;
++    {
++        SDL_DisplayMode pdm;
++        if(SDL_GetCurrentDisplayMode(0,&pdm)==0 && pdm.refresh_rate>0)
++            present_refresh_ticks=perf_frequency/(Uint64)pdm.refresh_rate;
++    }
 +#if RECOMP_LAUNCHER || defined(DYNA_R36S)
 +    unsigned return_to_title_ticks=0;
 +#endif
@@ -2125,7 +3311,7 @@ index df30a08..0db8b10 100644
      const char *presentation_trace_path=getenv("GENESIS_PRESENT_TRACE");
      FILE *presentation_trace=presentation_trace_path && *presentation_trace_path?fopen(presentation_trace_path,"w"):NULL;
      if(presentation_trace)fputs("guest_tick,present,phase,interpolated,counter,hash\n",presentation_trace);
-@@ -3566,6 +3912,7 @@ session_begin:;
+@@ -3566,6 +3955,7 @@ session_begin:;
          Uint64 phase_start=SDL_GetPerformanceCounter();
          Uint64 frame_start=phase_start;
          uint32_t phase_us[9]={0};
@@ -2133,7 +3319,7 @@ index df30a08..0db8b10 100644
  #define FRAME_PHASE(n) do { Uint64 now=SDL_GetPerformanceCounter(); phase_us[n]=(uint32_t)((now-phase_start)*1000000ull/host_perf_freq); phase_start=now; } while (0)
  
          runner_sram_complete(1); /* before guest progress or session/input changes */
-@@ -3613,6 +3960,10 @@ session_begin:;
+@@ -3613,6 +4003,10 @@ session_begin:;
                  genesis_hd_gpu_destroy(hd_gpu);hd_gpu=NULL;hd_checked=0;
                  SDL_DestroyTexture(s_load_hold_texture);s_load_hold_texture=NULL;
              }
@@ -2144,7 +3330,7 @@ index df30a08..0db8b10 100644
              load_hold_event(&ev, window);
  #if RECOMP_LAUNCHER
              if (recomp_runtime_ui_is_open(s_runtime_ui.ui))
-@@ -3621,6 +3972,24 @@ session_begin:;
+@@ -3621,6 +4015,24 @@ session_begin:;
                  cancel_load_hold();
                  recomp_runtime_ui_open(s_runtime_ui.ui); continue;
              }
@@ -2169,7 +3355,7 @@ index df30a08..0db8b10 100644
              if (recomp_runtime_ui_is_open(s_runtime_ui.ui) && (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP)) {
                  int k = runtime_ui_key(ev.key.keysym.sym); if (k >= 0) recomp_runtime_ui_handle_input(s_runtime_ui.ui, k, ev.type == SDL_KEYDOWN, ev.key.repeat);
                  continue;
-@@ -3708,6 +4077,18 @@ session_begin:;
+@@ -3708,6 +4120,18 @@ session_begin:;
          }
  
          if (!running) break; /* Close must not execute another game/render tick. */
@@ -2188,7 +3374,7 @@ index df30a08..0db8b10 100644
          {
              uint32_t pad = gamepad_overlay_mask();
              uint32_t menu = GP_OVERLAY_BACK | GP_OVERLAY_RB;
-@@ -3735,7 +4116,72 @@ session_begin:;
+@@ -3735,7 +4159,72 @@ session_begin:;
          }
  
  #if RECOMP_LAUNCHER
@@ -2262,7 +3448,15 @@ index df30a08..0db8b10 100644
  #endif
  
          /* LB saves immediately. RB starts a continuous hold to load slot 1;
-@@ -3868,6 +4314,17 @@ session_begin:;
+@@ -3846,6 +4335,7 @@ session_begin:;
+          * use += to accumulate into the provided buffer, not overwrite.
+          * Without this, each frame adds to the previous frame's leftovers,
+          * railing to maximum amplitude within a few frames (the "drone"). */
++        audio_mixer_join();
+         memset(s_fm_accum,  0, s_fm_count  * 2 * sizeof(cc_s16l));
+         memset(s_psg_accum, 0, s_psg_count *     sizeof(cc_s16l));
+         s_fm_count  = 0;
+@@ -3868,6 +4358,17 @@ session_begin:;
            else
  #endif
            collect_sim_input(&sim_in);
@@ -2280,7 +3474,7 @@ index df30a08..0db8b10 100644
            GenesisSimAudio sim_audio = {
                (int16_t *)s_fm_accum,  FM_ACCUM_FRAMES,  &s_fm_count,
                (int16_t *)s_psg_accum, PSG_ACCUM_FRAMES, &s_psg_count };
-@@ -3882,6 +4339,9 @@ session_begin:;
+@@ -3882,6 +4383,9 @@ session_begin:;
  #if GENESIS_HAS_RECOMP_NET
            Uint64 tick_t0 = SDL_GetPerformanceCounter();
  #endif
@@ -2290,7 +3484,7 @@ index df30a08..0db8b10 100644
            int completed = genesis_sim_step(&sim_in, &sim_audio, &sim_hooks);
  #if GENESIS_HAS_RECOMP_NET
            if (genesis_netplay_rollback_active())
-@@ -3893,11 +4353,27 @@ session_begin:;
+@@ -3893,11 +4397,27 @@ session_begin:;
             * every tick; the run must end on the undigested run's machine. */
            if (completed && s_digest_every) { GenesisRbDigest dd; genesis_rb_digest(&dd); }
            FRAME_PHASE(1);
@@ -2318,7 +3512,39 @@ index df30a08..0db8b10 100644
            if (!completed) {                        /* reverse-debug quit */
                fprintf(stderr,genesis_replay_finished()?"[session] diagnostic replay completed\n":
                    "[session] tick stopped by the post-drain hook (reverse-debug quit)\n");
-@@ -4167,6 +4643,7 @@ session_begin:;
+@@ -4022,6 +4542,8 @@ session_begin:;
+             for (int ef = 0; ef < cmd_cr.run_extra_frames; ef++) {
+                 frame_num++;
+                 s_current_frame_for_input = frame_num;
++                deferred_audio_observe();
++                audio_mixer_join();
+                 memset(s_fm_accum,  0, sizeof(s_fm_accum));
+                 memset(s_psg_accum, 0, sizeof(s_psg_accum));
+                 s_fm_count = 0; s_psg_count = 0;
+@@ -4047,8 +4569,12 @@ session_begin:;
+          * WAV capture lives inside audio_flush â€” keep flushing while a WAV
+          * is being recorded so --wav works with --turbo for headless
+          * paired captures. */
++        /* With GENESIS_AUDIO_ASYNC the samples are flushed after presentation,
++         * so FM/PSG synthesis overlaps texture upload and swap. */
++        int audio_deferred = audio_mixer_async_enabled();
++        uint32_t audio_frame = frame_num;
+         { extern int audio_wav_active(void);
+-          if (!turbo || audio_wav_active())
++          if (!audio_deferred && (!turbo || audio_wav_active()))
+             audio_flush(frame_num, !turbo,
+                         (const int16_t *)s_fm_accum, s_fm_count,
+                         (const int16_t *)s_psg_accum, s_psg_count); }
+@@ -4099,6 +4625,8 @@ session_begin:;
+                 if(presentation_trace)fclose(presentation_trace);
+     if(g_app_config.presentation_rate)fprintf(stderr,"[presentation] guest_ticks=%u presents=%llu interpolated=%llu counter_frequency=%llu\n",
+         frame_num,(unsigned long long)presentation_count,(unsigned long long)interpolation_count,(unsigned long long)perf_frequency);
++    if(present_drop)fprintf(stderr,"[present-drop] guest_ticks=%u presents=%llu dropped=%llu\n",
++        frame_num,(unsigned long long)presentation_count,(unsigned long long)present_dropped);
+     free(interpolation_image);
+     host_timing_dump(&host_timing, stderr);
+                 fprintf(stderr, "[input_script] exiting per script directive (code=%d)\n",
+@@ -4167,6 +4695,7 @@ session_begin:;
           * is enabled, transform a COPY into s_present_buf and upload that â€”
           * s_framebuf (the verified/hashed raw VDP output) is never modified. */
          if (!benchmark_frames) {
@@ -2326,7 +3552,7 @@ index df30a08..0db8b10 100644
          const uint32_t *present_src = s_framebuf;
  #if RECOMP_LAUNCHER
          if (!g_game_spec.video && s_runtime_ui.view_mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE
-@@ -4180,15 +4657,26 @@ session_begin:;
+@@ -4180,15 +4709,26 @@ session_begin:;
          }
  #endif
          int ui_open = 0;
@@ -2354,7 +3580,7 @@ index df30a08..0db8b10 100644
              s_color_lut_on ? present_color_row : NULL, &s_color_lut);
          if (prepared) present_src = (const uint32_t *)view.pixels;
          else
-@@ -4199,12 +4687,22 @@ session_begin:;
+@@ -4199,12 +4739,22 @@ session_begin:;
                      s_screen_width, s_screen_height, MAX_SCREEN_WIDTH);
                  present_src = s_present_buf;
              }
@@ -2380,7 +3606,7 @@ index df30a08..0db8b10 100644
  #if RECOMP_LAUNCHER
          int ui_width=s_screen_width;
          if (ui_open && s_screen_width==256) {
-@@ -4221,7 +4719,17 @@ session_begin:;
+@@ -4221,7 +4771,17 @@ session_begin:;
                  ui_width, s_screen_height, MAX_SCREEN_WIDTH * 4);
  #endif
          update_render_logical_size(renderer);
@@ -2398,7 +3624,7 @@ index df30a08..0db8b10 100644
  
          /* Nearest-filtered presentation uploads only the active area the VDP
           * reported. Linear filtering keeps the full upload so edge sampling
-@@ -4288,7 +4796,23 @@ session_begin:;
+@@ -4288,7 +4848,23 @@ session_begin:;
              }
              peer_view_was_active = peer_view_is_active;
          }
@@ -2423,7 +3649,7 @@ index df30a08..0db8b10 100644
  #if GENESIS_HAS_RECOMP_NET
          /* Process the peer INPUT and emit our CONFIRM before the blocking
           * present, so confirmation delivery overlaps vsync as well. */
-@@ -4312,7 +4836,12 @@ session_begin:;
+@@ -4312,7 +4888,12 @@ session_begin:;
              SDL_DisplayMode dm;int display=SDL_GetWindowDisplayIndex(window);
              display_rate=display>=0 && SDL_GetCurrentDisplayMode(display,&dm)==0 && dm.refresh_rate>0?dm.refresh_rate:target_fps;
          }
@@ -2437,7 +3663,7 @@ index df30a08..0db8b10 100644
          if(want_vsync!=presentation_vsync) {
              if(SDL_RenderSetVSync(renderer,want_vsync)==0)presentation_vsync=want_vsync;
          }
-@@ -4364,12 +4893,31 @@ session_begin:;
+@@ -4364,12 +4945,44 @@ session_begin:;
          } else {
              presentation_clock_reset(&presentation_clock);
              Uint64 now=SDL_GetPerformanceCounter();
@@ -2451,7 +3677,19 @@ index df30a08..0db8b10 100644
 +            }
              draw_load_hold(renderer);
 -            SDL_RenderPresent(renderer);++presentation_count;
-+            if(!(display_flags&(SDL_WINDOW_HIDDEN|SDL_WINDOW_MINIMIZED))){
++            int drop_present=0;
++            if(present_drop) {
++                Uint64 at=SDL_GetPerformanceCounter();
++                if(turbo || runtime_uncapped)
++                    drop_present=present_last_return && present_refresh_ticks &&
++                        at-present_last_return<present_refresh_ticks*9/10;
++                else
++                    drop_present=present_drop_run<2 && at>guest_deadline &&
++                        at-guest_deadline>frame_pacer.period/8;
++                if(drop_present){++present_dropped;++present_drop_run;}
++                else present_drop_run=0;
++            }
++            if(!drop_present && !(display_flags&(SDL_WINDOW_HIDDEN|SDL_WINDOW_MINIMIZED))){
 +                if (measure_swap) {
 +                    uint64_t cpu_started = host_thread_cpu_us();
 +                    Uint64 swap_started = SDL_GetPerformanceCounter();
@@ -2464,6 +3702,7 @@ index df30a08..0db8b10 100644
 +                        swap_timing.cpu_us = (uint32_t)(cpu_finished - cpu_started);
 +                } else SDL_RenderPresent(renderer);
 +                ++presentation_count;
++                if(present_drop)present_last_return=SDL_GetPerformanceCounter();
 +            }
          }
          FRAME_PHASE(8);
@@ -2471,7 +3710,23 @@ index df30a08..0db8b10 100644
  #if GENESIS_HAS_RECOMP_NET
          if (!genesis_netplay_active())
  #endif
-@@ -4396,11 +4944,16 @@ session_begin:;
+@@ -4379,6 +4992,15 @@ session_begin:;
+             genesis_local_states_note_frame(present_src, s_frame_stride,
+                                             s_screen_width, s_screen_height);
+         }
++        if (audio_deferred) {
++            extern int audio_wav_active(void);
++            deferred_audio_observe();
++            audio_mixer_join();
++            if (!turbo || audio_wav_active())
++                audio_flush(audio_frame, !turbo,
++                            (const int16_t *)s_fm_accum, s_fm_count,
++                            (const int16_t *)s_psg_accum, s_psg_count);
++        }
+         FRAME_PHASE(6);
+ #if GEN_ENABLE_TRACE
+         if (s_debug_enabled) cmd_server_record_timing(frame_num-1,phase_us);
+@@ -4396,11 +5018,16 @@ session_begin:;
              audio_get_host_timing(&audio_timing);
              host_timing_record(&host_timing, frame_num - 1,
                                (uint32_t)((phase_start - frame_start) * 1000000ull / host_perf_freq),
@@ -2489,7 +3744,16 @@ index df30a08..0db8b10 100644
      if (window_close_requested) {
          SDL_HideWindow(window);
          audio_close(); /* stop playback before persistence/optional diagnostics */
-@@ -4478,15 +5031,13 @@ session_begin:;
+@@ -4408,6 +5035,8 @@ session_begin:;
+     if(presentation_trace)fclose(presentation_trace);
+     if(g_app_config.presentation_rate)fprintf(stderr,"[presentation] guest_ticks=%u presents=%llu interpolated=%llu counter_frequency=%llu\n",
+         frame_num,(unsigned long long)presentation_count,(unsigned long long)interpolation_count,(unsigned long long)perf_frequency);
++    if(present_drop)fprintf(stderr,"[present-drop] guest_ticks=%u presents=%llu dropped=%llu\n",
++        frame_num,(unsigned long long)presentation_count,(unsigned long long)present_dropped);
+     free(interpolation_image);
+     runner_sram_complete(1); /* settle last-frame ACK before final state/report */
+     host_timing_dump(&host_timing, stderr);
+@@ -4478,15 +5107,13 @@ session_begin:;
  
      if (max_frames)
          fprintf(stderr, "[DONE] %u frames completed\n", frame_num);
@@ -2508,7 +3772,7 @@ index df30a08..0db8b10 100644
          double cycles_per_frame =
              frame_num ? (double)cpu_cycles / (double)frame_num : 0.0;
          /* Hash after the timer stops: correctness metadata must not reduce
-@@ -4628,5 +5179,10 @@ session_begin:;
+@@ -4628,5 +5255,10 @@ session_begin:;
      SDL_Quit();
      free(rom_buf);
      if(replay_path && (genesis_replay_failed() || !genesis_replay_finished()))return 2;
@@ -2545,10 +3809,10 @@ index 1cb9d42..02f9ae5 100644
   * handlers may rewrite either field before RTE. Work RAM wraps at 64 KiB. */
  static inline void native_interrupt_frame_write(uint8_t ram[65536],uint32_t sp,
 diff --git a/runner/native_interruptible.h b/runner/native_interruptible.h
-index 11c9641..60cefd9 100644
+index 11c9641..d5afae5 100644
 --- a/runner/native_interruptible.h
 +++ b/runner/native_interruptible.h
-@@ -7,4 +7,15 @@
+@@ -7,4 +7,20 @@
   * its return PC. The generated caller retains its single guest-stack pop. */
  typedef int (*GenesisNativeInstruction)(void *user,unsigned *cycles);
  int genesis_interruptible_native(uint32_t entry,GenesisNativeInstruction,void *user);
@@ -2563,6 +3827,11 @@ index 11c9641..60cefd9 100644
 +int genesis_native_poll_tail_ready(unsigned cycles);
 +enum { GENESIS_POLL_MAX_ITERATIONS = 8, GENESIS_POLL_INSTRUCTIONS = 3 };
 +unsigned genesis_native_poll_iterations(unsigned cycles_per_iteration, uint32_t spin_address);
++/* Full program only. Retire one instruction of a chain inside the current
++ * step() call, exactly as the main loop would, when that cannot yield and no
++ * interrupt request is latched. Returns 0 and changes nothing otherwise: the
++ * caller then reports the instruction to the main loop as usual. */
++int genesis_native_chain_advance(unsigned cycles);
  #endif
 diff --git a/runner/rb_probe.c b/runner/rb_probe.c
 index 6118cc2..7b6568d 100644
@@ -2578,10 +3847,10 @@ index 6118cc2..7b6568d 100644
  extern char __data_start[], _edata[], __bss_start[], _end[];
  static uint8_t *s_img;
 diff --git a/runner/rb_state.c b/runner/rb_state.c
-index 7294574..ed05b7d 100644
+index 7294574..804bce0 100644
 --- a/runner/rb_state.c
 +++ b/runner/rb_state.c
-@@ -41,8 +41,11 @@ _Static_assert(sizeof(g_ram) == 0x10000, "work RAM size changed");
+@@ -41,8 +41,12 @@ _Static_assert(sizeof(g_ram) == 0x10000, "work RAM size changed");
  #if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
  /* 64-bit layouts (the host pointers inside are scrubbed by machine_rb_save). */
  _Static_assert(sizeof(GVDP) == 65824, "GVDP changed: review machine_rb_save (pointers) and rb_state");
@@ -2589,14 +3858,15 @@ index 7294574..ed05b7d 100644
 -_Static_assert(sizeof(GenesisMachine) == 90576, "GenesisMachine changed: review machine_rb_save and rb_state");
 +/* Timer A and controller TH timestamps are scalar guest state copied by
 + * machine_rb_save; no new host pointers need scrubbing.
-+ * size-checked rollback loads reject images from the previous layout. */
++ * size-checked rollback loads reject images from the previous layout.
++ * The Z80 fast_ram host pointer is scrubbed and rewired like its callbacks. */
 +_Static_assert(sizeof(GenesisBus) == 24712, "GenesisBus changed: review machine_rb_save and rb_state");
-+_Static_assert(sizeof(GenesisMachine) == 90624, "GenesisMachine changed: review machine_rb_save and rb_state");
++_Static_assert(sizeof(GenesisMachine) == 90632, "GenesisMachine changed: review machine_rb_save and rb_state");
  #endif
  
  /* ---- sections ---------------------------------------------------------------- */
 diff --git a/runner/recomp_audio_drc.h b/runner/recomp_audio_drc.h
-index 0340757..2f05362 100644
+index 0340757..f03d520 100644
 --- a/runner/recomp_audio_drc.h
 +++ b/runner/recomp_audio_drc.h
 @@ -58,6 +58,8 @@ typedef struct {
@@ -2608,7 +3878,7 @@ index 0340757..2f05362 100644
  } rab_config;
  
  typedef struct {
-@@ -92,12 +94,15 @@ typedef struct rab_bridge {
+@@ -92,14 +94,28 @@ typedef struct rab_bridge {
      int    primed;          /* set once fill first reaches prime_ms            */
      double prime_ms;        /* fill needed to prime (preroll_ms or target_ms)  */
      float  last_out[2];     /* last emitted sample per channel (for holds)     */
@@ -2623,8 +3893,38 @@ index 0340757..2f05362 100644
 +    uint64_t loop_output_frames;
  
      rab_stats stats;
++
++    /* Concurrent publication (rab_try_push_concurrent). The producer stores
++     * in_count with release after writing ring slots; each pull snapshots it
++     * once into cons_in. After a pull the consumer publishes floor(out_pos)
++     * and its episode counters with atomic stores, so the producer can check
++     * room and report diagnostics without excluding the callback. guard keeps
++     * the interpolation and stall-loop history the next pull may read. */
++    uint64_t cons_in;
++    uint64_t out_floor_pub;
++    uint64_t pub_stretch_events, pub_stretch_frames, pub_underrun_events;
++    uint64_t guard;
  } rab_bridge;
-@@ -181,6 +186,8 @@ void rab_config_defaults(rab_config *c) {
+ 
+ /* Fill a config with the locked-in ecosystem defaults. You must still set
+@@ -134,6 +150,16 @@ double rab_fill_ms(const rab_bridge *b);
+ 
+ void rab_get_stats(const rab_bridge *b, rab_stats *out);
+ 
++/* Producer-only publication that runs concurrently with rab_pull. Returns 1
++ * after publishing the block, or 0 WITHOUT changing the bridge when the block
++ * would reach the guarded history; the caller then excludes the consumer and
++ * uses rab_try_push_prepared/rab_push as before. */
++int rab_try_push_concurrent(rab_bridge *b, const float *interleaved, int frames);
++/* Producer-side readings of the consumer's last published pull. */
++double rab_fill_ms_concurrent(const rab_bridge *b);
++void rab_get_published(const rab_bridge *b, uint64_t *stretch_events,
++                       uint64_t *stretch_frames, uint64_t *underrun_events);
++
+ #ifdef __cplusplus
+ }
+ #endif
+@@ -181,6 +207,8 @@ void rab_config_defaults(rab_config *c) {
      c->stretch_min_ms   = 5.0;
      c->stretch_max_ms   = 25.0;
      c->stretch_xfade_ms = 4.0;
@@ -2633,7 +3933,7 @@ index 0340757..2f05362 100644
  }
  
  int rab_init(rab_bridge *b, const rab_config *cfg) {
-@@ -193,6 +200,8 @@ int rab_init(rab_bridge *b, const rab_config *cfg) {
+@@ -193,6 +221,8 @@ int rab_init(rab_bridge *b, const rab_config *cfg) {
      memset(b, 0, sizeof(*b));
      b->cfg  = *cfg;
      b->half = cfg->taps / 2;
@@ -2642,7 +3942,25 @@ index 0340757..2f05362 100644
  
      /* Prototype lowpass cutoff (normalized to source Nyquist). When downsampling
       * (host < source) we must pull the cutoff in to suppress aliases; when
-@@ -254,7 +263,10 @@ void rab_reset(rab_bridge *b) {
+@@ -228,9 +258,17 @@ int rab_init(rab_bridge *b, const rab_config *cfg) {
+     double cap_ms = cfg->ring_ms;
+     if (cap_ms < cfg->target_ms + 40.0) cap_ms = cfg->target_ms + 40.0;
+     if (cap_ms < cfg->preroll_ms + 40.0) cap_ms = cfg->preroll_ms + 40.0; /* hold the boot pre-roll */
++    /* Concurrent publication also leaves the consumer's stall-loop history
++     * untouched; keep that and one video frame of headroom above the fill. */
++    cap_ms += cfg->stretch_max_ms + cfg->stretch_min_ms + cfg->stretch_xfade_ms + 25.0;
+     b->cap = (int64_t)(cfg->source_rate * cap_ms / 1000.0) + cfg->taps + 2;
+     b->ring = (float *)calloc((size_t)b->cap * cfg->channels, sizeof(float));
+     if (!b->ring) { free(b->coeffs); b->coeffs = NULL; return 7; }
++    /* A pull reads at most half taps behind floor(out_pos), or the stall loop
++     * at most stretch_max + stretch_min (+ crossfade, filter span) behind it. */
++    b->guard = (uint64_t)((cfg->stretch_max_ms + cfg->stretch_min_ms +
++                           cfg->stretch_xfade_ms) * cfg->source_rate / 1000.0)
++             + 2u * (uint64_t)cfg->taps + 8u;
+ 
+     rab_reset(b);
+     return 0;
+@@ -254,8 +292,16 @@ void rab_reset(rab_bridge *b) {
                      ? b->cfg.preroll_ms : b->cfg.target_ms;
      b->concealing = 0;
      b->loop_start = b->loop_len = b->loop_pos = 0.0;
@@ -2651,9 +3969,62 @@ index 0340757..2f05362 100644
 +    b->dc_ready = 0;
 +    memset(b->dc_mean, 0, sizeof(b->dc_mean));
      memset(&b->stats, 0, sizeof(b->stats));
++    b->cons_in = 0;
++    __atomic_store_n(&b->out_floor_pub, (uint64_t)(b->half - 1), __ATOMIC_RELEASE);
++    __atomic_store_n(&b->pub_stretch_events, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&b->pub_stretch_frames, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&b->pub_underrun_events, 0, __ATOMIC_RELAXED);
  }
  
-@@ -352,34 +364,45 @@ static void rab__update_controller(rab_bridge *b) {
+ void rab_free(rab_bridge *b) {
+@@ -316,9 +362,45 @@ int rab_try_push_prepared(rab_bridge *b, const float *in, int frames) {
+     return 1;
+ }
+ 
++int rab_try_push_concurrent(rab_bridge *b, const float *in, int frames) {
++    if (frames <= 0 || b->cap <= 1 || !b->ring) return 0;
++    uint64_t count = b->in_count;   /* producer-owned */
++    uint64_t floor_pos = __atomic_load_n(&b->out_floor_pub, __ATOMIC_ACQUIRE);
++    uint64_t fill = count > floor_pos ? count - floor_pos : 0;
++    /* Overwritten slots lie cap frames behind the new count. Keep them older
++     * than any history the consumer can still read; otherwise fall back. */
++    if (fill + (uint64_t)frames + b->guard + 1u >= (uint64_t)b->cap) return 0;
++    size_t ch = (size_t)b->cfg.channels;
++    size_t w = (size_t)(count % (uint64_t)b->cap);
++    size_t first = (size_t)b->cap - w;
++    if (first > (size_t)frames) first = (size_t)frames;
++    memcpy(b->ring + w * ch, in, first * ch * sizeof(float));
++    if (first < (size_t)frames)
++        memcpy(b->ring, in + first * ch,
++               ((size_t)frames - first) * ch * sizeof(float));
++    b->stats.pushed_frames += (uint64_t)frames;
++    __atomic_store_n(&b->in_count, count + (uint64_t)frames, __ATOMIC_RELEASE);
++    return 1;
++}
++
++double rab_fill_ms_concurrent(const rab_bridge *b) {
++    uint64_t count = b->in_count;
++    uint64_t floor_pos = __atomic_load_n(&b->out_floor_pub, __ATOMIC_ACQUIRE);
++    return count > floor_pos ? (double)(count - floor_pos) * 1000.0 / b->cfg.source_rate : 0.0;
++}
++
++void rab_get_published(const rab_bridge *b, uint64_t *stretch_events,
++                       uint64_t *stretch_frames, uint64_t *underrun_events) {
++    *stretch_events = __atomic_load_n(&b->pub_stretch_events, __ATOMIC_RELAXED);
++    *stretch_frames = __atomic_load_n(&b->pub_stretch_frames, __ATOMIC_RELAXED);
++    *underrun_events = __atomic_load_n(&b->pub_underrun_events, __ATOMIC_RELAXED);
++}
++
+ static void rab__update_controller(rab_bridge *b) {
+     rab_config *c = &b->cfg;
+-    double fill_ms = rab_fill_ms(b);
++    double fill_ms = (double)b->cons_in - b->out_pos;
++    if (fill_ms < 0.0) fill_ms = 0.0;
++    fill_ms = fill_ms * 1000.0 / c->source_rate;
+     b->stats.last_fill_ms = fill_ms;
+ 
+     if (!b->primed && fill_ms >= b->prime_ms) b->primed = 1;
+@@ -352,34 +434,45 @@ static void rab__update_controller(rab_bridge *b) {
      b->stats.last_correction = b->corr;
  }
  
@@ -2710,7 +4081,22 @@ index 0340757..2f05362 100644
      }
      return num / (sqrt(d1 * d2) + 1e-9);
  }
-@@ -425,6 +448,7 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+@@ -392,7 +485,7 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
+     int Lmin = (int)(b->cfg.stretch_min_ms * sr / 1000.0); if (Lmin < 1) Lmin = 1;
+     int Lmax = (int)(b->cfg.stretch_max_ms * sr / 1000.0); if (Lmax < Lmin) Lmax = Lmin;
+     int W = Lmin; if (W < 1) W = 1;
+-    int64_t oldest = (int64_t)b->in_count - b->cap + b->half + 2;
++    int64_t oldest = (int64_t)b->cons_in - b->cap + b->half + 2;
+     if (oldest < (int64_t)b->half) oldest = (int64_t)b->half;
+     while (Lmax > Lmin && (end_i - Lmax - W) < oldest) Lmax--;
+     if ((end_i - Lmax - W) < oldest) return (double)Lmin;
+@@ -420,11 +513,13 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
+ 
+ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+     int ch = b->cfg.channels;
++    b->cons_in = __atomic_load_n(&b->in_count, __ATOMIC_ACQUIRE);
+     rab__update_controller(b);
+ 
      double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
      double step  = b->cur_step;
      double xf    = b->cfg.stretch_xfade_ms * b->cfg.source_rate / 1000.0;
@@ -2718,7 +4104,22 @@ index 0340757..2f05362 100644
      if (xf < 1.0) xf = 1.0;
      /* A single new video frame is not a recovered queue. Resuming immediately
       * drains that chunk and restarts concealment on subsequent callbacks;
-@@ -446,16 +470,7 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+@@ -432,12 +527,12 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+      * Hold the read cursor through one refill instead. This changes device
+      * recovery only: no generated samples or guest frames are skipped. */
+     int recovering = b->concealing &&
+-        (double)b->in_count - b->out_pos < b->cfg.target_ms * b->cfg.source_rate / 1000.0;
++        (double)b->cons_in - b->out_pos < b->cfg.target_ms * b->cfg.source_rate / 1000.0;
+ 
+     for (int f = 0; f < frames; ++f) {
+         int64_t i   = (int64_t)floor(b->out_pos);
+         int64_t newest_needed = i + b->half;
+-        int     have = b->primed && !recovering && (newest_needed < (int64_t)b->in_count)
++        int     have = b->primed && !recovering && (newest_needed < (int64_t)b->cons_in)
+                        && ((i - b->half + 1) >= 0);
+ 
+         float s[2] = {0.0f, 0.0f};
+@@ -446,53 +541,53 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
          if (have) {
              /* live forward play; caught up to real audio, so leave conceal mode */
              b->concealing = 0;
@@ -2736,7 +4137,17 @@ index 0340757..2f05362 100644
              b->out_pos += step;             /* advance only when we consumed live */
              delivering = 1;
          } else if (b->primed && b->cfg.stretch_enable
-@@ -471,23 +486,32 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+-                   && (int64_t)b->in_count > (int64_t)(2 * b->half + 4)) {
++                   && (int64_t)b->cons_in > (int64_t)(2 * b->half + 4)) {
+             /* Producer stalled: conceal by looping the most recent audio,
+              * pitch-aligned, instead of fading to silence. out_pos is held at the
+              * stall edge so live play resumes seamlessly once the producer
+              * recovers (the concealed time becomes latency the servo drains). */
+             if (!b->concealing) {
+-                int64_t end_i = (int64_t)b->in_count - b->half - 1;
++                int64_t end_i = (int64_t)b->cons_in - b->half - 1;
+                 if (end_i < (int64_t)b->half + 2) end_i = (int64_t)b->half + 2;
+                 b->loop_len   = rab__find_loop_len(b, end_i);
                  b->loop_start = (double)end_i - b->loop_len;
                  if (b->loop_start < (double)b->half) b->loop_start = (double)b->half;
                  b->loop_pos   = b->loop_start;
@@ -2782,7 +4193,13 @@ index 0340757..2f05362 100644
          } else {
              /* not primed, or no history to loop: hold last sample, fade to silence */
              s[0] = b->last_out[0];
-@@ -501,6 +525,21 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+             if (ch == 2) s[1] = b->last_out[1];
+-            if (b->primed && newest_needed >= (int64_t)b->in_count)
++            if (b->primed && newest_needed >= (int64_t)b->cons_in)
+                 b->stats.underrun_events++;
+         }
+ 
+@@ -501,6 +596,21 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
              if (ch == 2) b->last_out[1] = s[1];
          }
  
@@ -2804,8 +4221,43 @@ index 0340757..2f05362 100644
          /* smooth gate: fade toward 1 when delivering audio, toward 0 else */
          double target_gain = delivering ? 1.0 : 0.0;
          if (b->gain < target_gain) {
+@@ -517,6 +627,13 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
+         }
+     }
+     b->stats.pulled_frames += (uint64_t)frames;
++    __atomic_store_n(&b->pub_stretch_events, b->stats.stretch_events, __ATOMIC_RELAXED);
++    __atomic_store_n(&b->pub_stretch_frames, b->stats.stretch_frames, __ATOMIC_RELAXED);
++    __atomic_store_n(&b->pub_underrun_events, b->stats.underrun_events, __ATOMIC_RELAXED);
++    {   /* reads of this pull are complete: release the slots behind it */
++        double fp = b->out_pos > 0.0 ? floor(b->out_pos) : 0.0;
++        __atomic_store_n(&b->out_floor_pub, (uint64_t)fp, __ATOMIC_RELEASE);
++    }
+ }
+ 
+ void rab_get_stats(const rab_bridge *b, rab_stats *out) { *out = b->stats; }
+diff --git a/runner/sim_step.c b/runner/sim_step.c
+index 5b530a1..49b790f 100644
+--- a/runner/sim_step.c
++++ b/runner/sim_step.c
+@@ -70,12 +70,11 @@ int genesis_sim_step(const GenesisSimInput *in, const GenesisSimAudio *audio,
+         GenesisSimAudio scratch = { s_scratch_fm, SIM_SCRATCH_FM_FRAMES, NULL,
+                                     s_scratch_psg, SIM_SCRATCH_PSG_FRAMES, NULL };
+         const GenesisSimAudio *a = (audio && audio->fm && audio->psg) ? audio : &scratch;
+-        size_t fm_n = 0, psg_n = 0;
++        /* The counts are written by the drain itself, which may finish on the
++         * async audio worker; readers call audio_mixer_join() first. */
+         audio_mixer_drain(GENESIS_SIM_WALL_FRAME_MASTER_CYCLES,
+-                          a->fm,  a->fm_cap,  &fm_n,
+-                          a->psg, a->psg_cap, &psg_n);
+-        if (a->fm_count)  *a->fm_count  = fm_n;
+-        if (a->psg_count) *a->psg_count = psg_n;
++                          a->fm,  a->fm_cap,  a->fm_count,
++                          a->psg, a->psg_cap, a->psg_count);
+     }
+     if (hooks->post_drain && !hooks->post_drain(hooks->ctx))
+         return 0;
 diff --git a/runner/video/genesis_bus.c b/runner/video/genesis_bus.c
-index d0e1647..70e6da9 100644
+index d0e1647..13c772e 100644
 --- a/runner/video/genesis_bus.c
 +++ b/runner/video/genesis_bus.c
 @@ -89,10 +89,11 @@ extern void glue_charge_68k_stall(uint32_t cycles);
@@ -2950,7 +4402,24 @@ index d0e1647..70e6da9 100644
  }
  
  static void io_write(GenesisBus *b, uint32_t a, uint8_t v)
-@@ -370,7 +422,11 @@ uint16_t gbus_read16(GenesisBus *b, uint32_t a)
+@@ -328,6 +380,16 @@ static void io_write(GenesisBus *b, uint32_t a, uint8_t v)
+ uint16_t gbus_read16(GenesisBus *b, uint32_t a)
+ {
+     a &= 0xFFFFFFu;
++    /* Fast path: without cartridge SRAM nothing can shadow ROM or work RAM
++     * ($400000-$9FFFFF expansion windows never overlap $FF0000+), so skip the
++     * SRAM/expansion decode. Same result as the generic chain below. */
++    if (!b->sram_present) {
++        if (a < 0x400000u) return (uint16_t)((g_rom[a] << 8) | g_rom[a + 1]);
++        if (a >= 0xFF0000u) {
++            uint16_t o = (uint16_t)(a & 0xFFFFu);
++            return (uint16_t)((g_ram[o] << 8) | g_ram[(uint16_t)(o + 1)]);
++        }
++    }
+     if (sram_hit(b, a)) {                                            /* SRAM    */
+         uint32_t o = a - b->sram_base;
+         return (uint16_t)((b->sram[o] << 8) | b->sram[(o + 1u) % b->sram_size]);
+@@ -370,7 +432,11 @@ uint16_t gbus_read16(GenesisBus *b, uint32_t a)
          }
          return 0xFFFFu;                          /* bank/PSG region: open bus  */
      }
@@ -3007,8 +4476,63 @@ index 242774c..4734649 100644
  
  /* Optional cartridge work RAM in the otherwise unmapped $800000-$9FFFFF
   * window. Like g_rom_ext, this is a single game-owned cartridge mapping.
+diff --git a/runner/video/genesis_frame_pixels.h b/runner/video/genesis_frame_pixels.h
+index 59fd8a2..5f320da 100644
+--- a/runner/video/genesis_frame_pixels.h
++++ b/runner/video/genesis_frame_pixels.h
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ #include <stddef.h>
+ #include <limits.h>
++#include <stdlib.h>
+ #include <string.h>
+ typedef struct GenesisPixelView { const void *pixels;int pitch_bytes,writable; } GenesisPixelView;
+ typedef void (*GenesisPixelTransform)(void *user,const void *src,void *dst,int count);
+@@ -48,9 +49,42 @@ static inline int genesis_frame_pixels(GenesisPixelView *view,const void *raw,in
+     }
+     view->pixels=scratch;view->pitch_bytes=scratch_pitch;view->writable=1;return 1;
+ }
++/* Eight independent lookups per two index words. Needs a complete 256-entry
++ * palette and output that does not alias the indices or the palette. Holds no
++ * state. */
++static inline void genesis_pixels_expand_words(uint32_t *out,const uint8_t *indices,
++    int count,const uint32_t *palette)
++{
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++    for(;count>=8;count-=8,indices+=8,out+=8) {
++        uint32_t p,q;
++        memcpy(&p,indices,4);memcpy(&q,indices+4,4);
++        uint32_t a=palette[p&255u],b=palette[(p>>8)&255u];
++        uint32_t c=palette[(p>>16)&255u],d=palette[p>>24];
++        uint32_t e=palette[q&255u],f=palette[(q>>8)&255u];
++        uint32_t g=palette[(q>>16)&255u],h=palette[q>>24];
++        out[0]=a;out[1]=b;out[2]=c;out[3]=d;out[4]=e;out[5]=f;out[6]=g;out[7]=h;
++    }
++#endif
++    while(count-->0)*out++=palette[*indices++];
++}
++/* GENESIS_VDP_FAST_EXPAND=1, read once (default off). Concurrent first calls
++ * store the same value. */
++static inline int genesis_pixels_fast_expand(void)
++{
++    static int enabled=-1;
++    if(enabled<0) {
++        const char *value=getenv("GENESIS_VDP_FAST_EXPAND");
++        enabled=value && value[0]=='1' && !value[1];
++    }
++    return enabled;
++}
+ static inline void genesis_pixels_expand(uint32_t *out,const uint8_t *indices,
+     int count,const uint32_t *palette,unsigned colors,uint32_t fallback)
+ {
++    if(colors>=256u && genesis_pixels_fast_expand()) {
++        genesis_pixels_expand_words(out,indices,count,palette);return;
++    }
+     for(int x=0;x<count;++x){unsigned i=indices[x];out[x]=i<colors?palette[i]:fallback;}
+ }
+ #endif
 diff --git a/runner/video/genesis_machine.c b/runner/video/genesis_machine.c
-index bfbe22d..1946c2d 100644
+index bfbe22d..1e09467 100644
 --- a/runner/video/genesis_machine.c
 +++ b/runner/video/genesis_machine.c
 @@ -4,6 +4,12 @@
@@ -3024,7 +4548,25 @@ index bfbe22d..1946c2d 100644
  #if GENESIS_HD_JOBS
  #include "genesis_raster_jobs.h"
  #endif
-@@ -364,19 +370,12 @@ int machine_rb_load(const void *src, size_t len)
+@@ -218,6 +224,8 @@ static void machine_wire_pointers(void)
+     g_machine.z80.port_in        = z80_port_in;
+     g_machine.z80.port_out       = z80_port_out;
+     g_machine.z80.userdata       = &g_machine.bus;
++    /* gbus_z80_read maps $0000-$3FFF to this mirrored RAM, no side effects. */
++    g_machine.z80.fast_ram       = g_machine.bus.z80_ram;
+ }
+ 
+ void machine_init(void)
+@@ -299,7 +307,7 @@ static void machine_scrub_pointers(GenesisMachine *m)
+     m->bus.vdp = NULL;
+     m->z80.read_byte = NULL;  m->z80.write_byte = NULL;
+     m->z80.port_in = NULL;    m->z80.port_out = NULL;
+-    m->z80.userdata = NULL;
++    m->z80.userdata = NULL;   m->z80.fast_ram = NULL;
+ }
+ 
+ size_t machine_rb_save(void *dst, size_t cap)
+@@ -364,19 +372,12 @@ int machine_rb_load(const void *src, size_t len)
  
  void machine_set_pad(int port, uint16_t buttons)
  {
@@ -3046,7 +4588,49 @@ index bfbe22d..1946c2d 100644
  }
  
  /* NTSC raster timing. */
-@@ -528,6 +527,29 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+@@ -428,6 +429,20 @@ uint32_t machine_z80_stamp(void)
+     return s_line_base + s_z80_off;
+ }
+ 
++static uint32_t dyna_z80_hist[0x10000];
++static void dyna_z80_stats_dump(void)
++{
++    for (uint32_t i = 0; i < 0x10000u; i++)
++        if (dyna_z80_hist[i] >= 64)
++            fprintf(stderr, "[Z80-PC] $%04X n=%u\n", (unsigned)i, dyna_z80_hist[i]);
++}
++static int dyna_z80_stats_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("DYNA_Z80_PC_STATS"); on = (e && *e == '1'); if (on) atexit(dyna_z80_stats_dump); }
++    return on;
++}
++
+ static void step_z80(GenesisMachine *m, uint32_t target)
+ {
+     if (!m->bus.z80_reset_off || m->bus.z80_busreq) return;   /* Z80 halted */
+@@ -456,6 +471,20 @@ static void step_z80(GenesisMachine *m, uint32_t target)
+ #if defined(GENESIS_Z80_RECOMP) && !defined(GENESIS_Z80_STEP_PUBLICATION_REFERENCE)
+     done=z80_recomp_run_slice(done,target,&s_z80_off,MASTER_PER_Z80);
+ #else
++    /* DYNA_Z80_PC_STATS=1: histogram of interpreted Z80 PCs (dump at exit). */
++    if (dyna_z80_stats_on()) {
++        while (done < target) {
++            s_z80_off = done * MASTER_PER_Z80;
++            dyna_z80_hist[m->z80.pc]++;
++#ifdef GENESIS_Z80_RECOMP
++            done+=z80_recomp_step_one();
++#else
++            unsigned long c0s = m->z80.cyc;
++            z80_step(&m->z80);
++            done += (uint32_t)(m->z80.cyc - c0s);
++#endif
++        }
++    } else
+     while (done < target) {
+         /* Stamp chip writes made by this instruction at its start cycle
+          * (master) — machine_z80_stamp() reads this for the event queue. */
+@@ -528,6 +557,29 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
      static uint8_t  idxbuf[GVDP_MAX_WIDTH];
      static uint32_t rowbuf[GVDP_MAX_WIDTH];
      static GVDPRasterRow raster;
@@ -3076,7 +4660,7 @@ index bfbe22d..1946c2d 100644
  
      for (int line = 0; line < LINES_TOTAL; line++) {
          unsigned irq = gvdp_begin_scanline(&m->vdp, line);
-@@ -536,7 +558,24 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+@@ -536,7 +588,24 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
          s_z80_off   = 0;   /* 68K writes during the chunk below land at the line start */
  
          /* Advance the recompiled 68K ~one scanline (it parks at WaitForVBlank). */
@@ -3101,7 +4685,7 @@ index bfbe22d..1946c2d 100644
  
          /* If a prior V-int was latched while the 68K had IRQs masked (e.g. a
           * move #$2700,sr screen transition), deliver it now that the chunk above
-@@ -546,7 +585,9 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+@@ -546,7 +615,9 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
          glue_own_hint_service_latched(&m->vdp);
  
          /* Step the Z80 (SMPS driver) for its share of the line. */
@@ -3111,7 +4695,7 @@ index bfbe22d..1946c2d 100644
  
          /* Deliver interrupts to the 68K (and the Z80 at vblank). */
          if (irq & GVDP_IRQ_VBLANK) {
-@@ -579,6 +620,7 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+@@ -579,6 +650,7 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
              glue_own_interrupt(6, &m->vdp);
          }
  
@@ -3119,7 +4703,7 @@ index bfbe22d..1946c2d 100644
          /* Render + emit active scanlines. In interlace mode 2 each raster
           * line yields TWO output rows (the even and odd fields' lines,
           * rendered progressively into a 448-row frame). */
-@@ -618,7 +660,13 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+@@ -618,7 +690,13 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
                      if(pixels && pixels->indexed) {
                          native_row_prepare(&native);
                          if(!pixels->accepts || pixels->accepts(pixels->user,row,native.width)) {
@@ -3133,7 +4717,7 @@ index bfbe22d..1946c2d 100644
                              continue;
                          }
                      }
-@@ -629,13 +677,36 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+@@ -629,13 +707,36 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
              }
          }
  
@@ -3145,7 +4729,7 @@ index bfbe22d..1946c2d 100644
  
          m->master_cycle += MASTER_PER_LINE;
 +        R36S_RASTER_PHASE(3);
-+    }
+     }
 +#ifdef DYNA_R36S
 +    if (profile) {
 +        g_gvdp_profile_compose=0;
@@ -3164,7 +4748,7 @@ index bfbe22d..1946c2d 100644
 +            fprintf(stderr, "[R36S-68K-PEAK] frame=%ld line=%d us=%llu instructions=%llu pc_start=%06x pc_end=%06x\n",
 +                    trace_frame, slowest.line, (unsigned long long)(slowest.ticks * 1000000ull / frequency),
 +                    (unsigned long long)slowest.instructions, slowest.pc_start, slowest.pc_end);
-     }
++    }
 +#endif
 +#undef R36S_RASTER_PHASE
      g_snd_frame++;   /* [SND-TRACE] */
@@ -3213,12 +4797,16 @@ index b4d40da..03b1ac3 100644
  
  /* Immutable eight-pixel VRAM pattern row. Rebuild at each tile boundary in
 diff --git a/runner/video/genesis_vdp.c b/runner/video/genesis_vdp.c
-index 353ada4..9b72a3e 100644
+index 353ada4..7b95d57 100644
 --- a/runner/video/genesis_vdp.c
 +++ b/runner/video/genesis_vdp.c
-@@ -16,6 +16,11 @@
+@@ -14,8 +14,15 @@
+ #include "genesis_vdp.h"
+ #include "genesis_tile_row.h"
  #include "genesis_vdp_compose.h"
++#include "genesis_vdp_kernels.h"
  #include "genesis_dac.h"
++#include <stdlib.h>
  #include <string.h>
 +#ifdef DYNA_R36S
 +#include <SDL2/SDL.h>
@@ -3228,7 +4816,7 @@ index 353ada4..9b72a3e 100644
  #if GENESIS_HD_JOBS
  #include "genesis_raster_jobs.h"
  #else
-@@ -35,10 +40,10 @@ static inline void gvdp_hd_emit(unsigned layer,unsigned x,unsigned count,uint32_
+@@ -35,10 +42,10 @@ static inline void gvdp_hd_emit(unsigned layer,unsigned x,unsigned count,uint32_
  #define GENESIS_BATCHED_PLANES 0
  #endif
  #ifndef GENESIS_NATIVE_COMPOSE
@@ -3241,7 +4829,36 @@ index 353ada4..9b72a3e 100644
  #endif
  /* Four states per layer: transparent/opaque crossed with low/high priority.
   * Select byte 0=backdrop, 1=B, 2=A, 3=sprite; bit 2 reports any opaque high
-@@ -500,6 +505,7 @@ unsigned gvdp_begin_scanline(GVDP *v, int line)
+@@ -109,6 +116,28 @@ enum {
+  * this lives outside the GVDP struct). */
+ static uint32_t s_pending_68k_stall = 0;
+ 
++/* ---- Opt-in fast paths ----------------------------------------------------
++ * Host presentation choice, outside the serialized GVDP. Resolved once from
++ * the environment on first use unless a host set it explicitly. */
++#define GVDP_FAST_UNSET 0x80000000u
++static unsigned s_fast_paths = GVDP_FAST_UNSET;
++static int fast_env(const char *name)
++{
++    const char *value = getenv(name);
++    return value && value[0] == '1' && !value[1];
++}
++void gvdp_set_fast_paths(unsigned mask)
++{
++    s_fast_paths = mask & (GVDP_FAST_PLANES | GVDP_FAST_SPRITES);
++}
++unsigned gvdp_fast_paths(void)
++{
++    if (s_fast_paths == GVDP_FAST_UNSET)
++        gvdp_set_fast_paths((fast_env("GENESIS_VDP_FAST_PLANES") ? GVDP_FAST_PLANES : 0u) |
++                            (fast_env("GENESIS_VDP_FAST_SPRITES") ? GVDP_FAST_SPRITES : 0u));
++    return s_fast_paths;
++}
++
+ /* ---- Lifecycle ------------------------------------------------------------ */
+ void gvdp_init(GVDP *v)
+ {
+@@ -500,6 +529,7 @@ unsigned gvdp_begin_scanline(GVDP *v, int line)
   * compositor below. */
  static uint8_t s_spr_idx[GVDP_MAX_WIDTH];   /* palette index 0..63            */
  static uint8_t s_spr_op [GVDP_MAX_WIDTH];   /* opaque sprite pixel            */
@@ -3249,7 +4866,7 @@ index 353ada4..9b72a3e 100644
  static uint8_t s_spr_hi [GVDP_MAX_WIDTH];   /* sprite priority bit            */
  static uint8_t s_spr_shadow_op[GVDP_MAX_WIDTH]; /* operator: force shadow     */
  static uint8_t s_spr_hilite_op[GVDP_MAX_WIDTH]; /* operator: highlight        */
-@@ -669,6 +675,7 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+@@ -669,6 +699,7 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
       * `offset` = output column that authentic screen column 0 maps to (centers
       * the view in the canvas). */
      memset(s_spr_op, 0, (size_t)total);
@@ -3257,7 +4874,73 @@ index 353ada4..9b72a3e 100644
      memset(s_spr_shadow_op, 0, (size_t)total);
      memset(s_spr_hilite_op, 0, (size_t)total);
  
-@@ -768,6 +775,7 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+@@ -684,7 +715,18 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+     /* Tracks the first opaque sprite owner per pixel (first-wins; a second
+      * opaque hit raises the collision flag). */
+     static uint8_t drawn[GVDP_MAX_WIDTH];
+-    memset(drawn, 0, (size_t)total);
++#if GENESIS_ARM_TILE_ROWS && GENESIS_BATCHED_PLANES
++    /* Native VRAM sprites only: HD capture and private art/palettes keep the
++     * reference path. The fast path uses s_spr_owner as the occupancy lane. */
++    const int fast = (gvdp_fast_paths() & GVDP_FAST_SPRITES) && !hd && !s_ext_tiles &&
++                     !s_sprite_patterns[0] && !s_sprite_patterns[1];
++    const GVDPKSprites lanes = { s_spr_idx, s_spr_op, s_spr_hi, s_spr_owner,
++                                 s_spr_shadow_op, s_spr_hilite_op };
++    uint8x8_t collision = vdup_n_u8(0);
++#else
++    const int fast = 0;
++#endif
++    if (!fast) memset(drawn, 0, (size_t)total);
+ 
+     int link = 0, on_line = 0, pixels_budget = total;
+ 
+@@ -692,8 +734,6 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+         uint16_t e = (uint16_t)(sat + link * 8);
+         int y      = (vram_read_word(v, e) & 0x3FF) - (im2 ? 256 : 128);
+         uint8_t sz = v->vram[(uint16_t)(e + 2)];
+-        unsigned pattern_bytes;
+-        const uint8_t *patterns=gvdp_sprite_patterns(sz,&pattern_bytes);
+         int hsz    = ((sz >> 2) & 3) + 1;     /* width  in cells (1..4)        */
+         int vsz    = (sz & 3) + 1;            /* height in cells (1..4)        */
+         int height = vsz << cell_h_shift;
+@@ -702,6 +742,9 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+         if (line >= y && line < y + height) {
+             if (++on_line > max_per_line && !s_unlimited_sprites) { v->sprite_overflow = 1; break; }
+ 
++            /* The pattern bank matters only to a piece on this row. */
++            unsigned pattern_bytes = 0;
++            const uint8_t *patterns = fast ? NULL : gvdp_sprite_patterns(sz,&pattern_bytes);
+             uint16_t attr = vram_read_word(v, (uint16_t)(e + 4));
+             /* 10-bit sprite X (was 0x1FF). The centered widescreen view needs
+              * sprite X up to ~512 at the right edge; with a 9-bit mask that
+@@ -739,6 +782,26 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+             for (int cell = 0; cell < hsz; ++cell) {
+                 int cellx = hf ? hsz - 1 - cell : cell;
+                 int tileno = (tile + cellx * vsz + celly) & 0x07ff;
++#if GENESIS_ARM_TILE_ROWS && GENESIS_BATCHED_PLANES
++                if (fast) {
++                    int left = screen_x + cell * 8;
++                    if (left <= -8 || left >= total) continue;
++                    uint32_t raw;
++                    memcpy(&raw, v->vram + (uint16_t)(tileno * tile_bytes + fy * 4), sizeof raw);
++                    if (!raw) continue;      /* no pixel, no collision, no write */
++                    unsigned operators = sh_mode && pal == 3;
++                    if (left >= 0 && left <= total - 8) {
++                        collision = gvdp_k_sprite_cell(&lanes, left, raw, (unsigned)hf,
++                            (unsigned)(pal * 16), (unsigned)pri, (unsigned)(link + 1),
++                            operators, collision);
++                    } else {
++                        collision = gvdp_k_sprite_cell_clipped(&lanes, left, total, raw,
++                            (unsigned)hf, (unsigned)(pal * 16), (unsigned)pri,
++                            (unsigned)(link + 1), operators, collision);
++                    }
++                    continue;
++                }
++#endif
+                 unsigned pattern_address=(unsigned)tileno*tile_bytes+(unsigned)fy*4u;
+                 uint16_t pa=(uint16_t)pattern_address;
+                 uint32_t bits=0;
+@@ -768,6 +831,7 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
                          if(hd)visible|=1u<<fx;
                      }
                      s_spr_hi[sx] = (uint8_t)pri;
@@ -3265,7 +4948,7 @@ index 353ada4..9b72a3e 100644
                      drawn[sx] = 1;
                  }
                  if(visible) {
-@@ -808,6 +816,7 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+@@ -808,6 +872,7 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
                      s_spr_op[sx]  = 1;
                  }
                  s_spr_hi[sx] = (uint8_t)pri;
@@ -3273,7 +4956,79 @@ index 353ada4..9b72a3e 100644
                  drawn[sx] = 1;
              }
  #endif
-@@ -1041,6 +1050,7 @@ static int capture_scanline(GVDP *v, int line, GVDPRasterRow *row,int presented)
+@@ -819,6 +884,10 @@ static void sprite_render_line(GVDP *v, int line, int total, int offset)
+         if (next == 0) break;     /* link 0 terminates the list */
+         link = next;
+     }
++#if GENESIS_ARM_TILE_ROWS && GENESIS_BATCHED_PLANES
++    /* Raised before returning, so a status read after this row sees it. */
++    if (vget_lane_u64(vreinterpret_u64_u8(collision), 0)) v->sprite_collision = 1;
++#endif
+ }
+ 
+ void gvdp_evaluate_scanline(GVDP *v, int line)
+@@ -906,6 +975,47 @@ fetch_plane_pixel(const GVDP *v, PlanePixelCache *cache,
+ }
+ #undef GVDP_HOT_INLINE
+ 
++/* Private art/palettes and HD capture need the per-tile reference service. */
++#if GENESIS_ARM_TILE_ROWS
++static int fast_planes_usable(void)
++{
++    return (gvdp_fast_paths() & GVDP_FAST_PLANES) && !s_ext_tiles && !gvdp_hd_capturing();
++}
++static void fast_plane_span(const GVDP *v, uint8_t *out, int count, uint16_t base,
++                            int wt, int ht, int px, int py, int im2)
++{
++    int shift = im2 ? 4 : 3, fy_mask = (1 << shift) - 1;
++    py &= (ht << shift) - 1;
++    gvdp_k_plane_span(v->vram, out, count, (uint16_t)(base + (py >> shift) * wt * 2),
++                      (unsigned)(wt * 8 - 1), px, (unsigned)(py & fy_mask),
++                      (unsigned)fy_mask, im2 ? 64u : 32u);
++}
++
++/* Full-screen vertical scroll needs no 16-pixel column chunks: plane B is one
++ * span and plane A at most three (scroll, window, scroll). `a` and `b` point at
++ * the output column of screen x == -extra. */
++static void fast_plane_row(const GVDP *v, uint8_t *a, uint8_t *b, int w, int extra,
++    uint16_t base_a, uint16_t base_b, uint16_t base_w, int wt, int ht, int win_wt,
++    int hs_a, int hs_b, int vs_a, int vs_b, int window_x, int right, int vertical,
++    int line, int im2)
++{
++    int count = w + 2 * extra, from, to;
++    int edge = window_x < w ? window_x : w;
++    if (vertical) { from = 0; to = w; }
++    else if (right) { from = edge; to = w; }
++    else { from = 0; to = edge; }
++    fast_plane_span(v, b, count, base_b, wt, ht, -extra - hs_b, line + vs_b, im2);
++    if (from >= to) {
++        fast_plane_span(v, a, count, base_a, wt, ht, -extra - hs_a, line + vs_a, im2);
++        return;
++    }
++    fast_plane_span(v, a, extra + from, base_a, wt, ht, -extra - hs_a, line + vs_a, im2);
++    fast_plane_span(v, a + extra + from, to - from, base_w, win_wt, ht, from, line, im2);
++    fast_plane_span(v, a + extra + to, w + extra - to, base_a, wt, ht, to - hs_a,
++                    line + vs_a, im2);
++}
++#endif
++
+ /* Native tile-row service: resolve the name table and fetch four pattern bytes
+  * once per tile span, then publish packed index/opacity/priority metadata.
+  * This cache is local to one stable-VRAM scanline, so no invalidation protocol
+@@ -914,6 +1024,12 @@ static void fetch_plane_span(const GVDP *v, uint8_t *out, uint8_t *private_out,
+                              uint16_t base, int wt, int ht, int px, int py, int im2,
+                              unsigned layer,unsigned dest_x)
+ {
++#if GENESIS_ARM_TILE_ROWS
++    if (!private_out && fast_planes_usable()) {
++        fast_plane_span(v, out, count, base, wt, ht, px, py, im2);
++        return;
++    }
++#endif
+     int shift = im2 ? 4 : 3, fy_mask = (1 << shift) - 1;
+     int tile_bytes = im2 ? 64 : 32, mask = wt * 8 - 1;
+     py &= (ht << shift) - 1;
+@@ -1041,6 +1157,7 @@ static int capture_scanline(GVDP *v, int line, GVDPRasterRow *row,int presented)
          }
      }
      memcpy(row->sprite,s_spr_idx,row->width);memcpy(row->opaque,s_spr_op,row->width);
@@ -3281,7 +5036,40 @@ index 353ada4..9b72a3e 100644
      memcpy(row->high,s_spr_hi,row->width);memcpy(row->shadow_op,s_spr_shadow_op,row->width);
      memcpy(row->hilite_op,s_spr_hilite_op,row->width);
      if(presented) {
-@@ -1244,6 +1254,9 @@ int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
+@@ -1051,6 +1168,14 @@ static int capture_scanline(GVDP *v, int line, GVDPRasterRow *row,int presented)
+     }
+     unsigned end=row->start+block;
+     row->private_planes=(uint8_t)(presented && s_ext_tiles != NULL);
++#if GENESIS_ARM_TILE_ROWS
++    if(!two_cell && !row->private_planes && fast_planes_usable()) {
++        fast_plane_row(v,row->plane_a+row->start,row->plane_b+row->start,w,extra,
++            base_a,base_b,base_w,wt,ht,win_wt,hs_a,hs_b,full_a,full_b,window_x,right,
++            vertical,line,im2);
++        end=row->start;                 /* the column walk below is complete */
++    }
++#endif
+     for (int x=-extra,xo=(int)row->start;xo<(int)end;) {
+         int boundary=x<0?0:x>=w?w+extra:((x>>4)+1)*16;
+         if(boundary>w+extra)boundary=w+extra;
+@@ -1210,7 +1335,16 @@ int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
+     uint8_t plane_a[GVDP_MAX_WIDTH], plane_b[GVDP_MAX_WIDTH];
+     uint8_t private_a[GVDP_MAX_WIDTH], private_b[GVDP_MAX_WIDTH];
+     int private_planes=s_ext_tiles!=NULL;
+-    if(batched_planes) {
++    int whole_row=0;
++#if GENESIS_ARM_TILE_ROWS
++    if(batched_planes && !vmode_2cell && !private_planes && fast_planes_usable()) {
++        fast_plane_row(v,plane_a+content_start,plane_b+content_start,w,content_extra,
++            base_a,base_b,base_w,wt,ht,win_wt,hs_a,hs_b,full_vs_a,full_vs_b,window_x,
++            window_h_right,window_v_in,line,im2);
++        whole_row=1;
++    }
++#endif
++    if(batched_planes && !whole_row) {
+         for (int x = -content_extra, xo = content_start; xo < content_end;) {
+             int boundary;
+             if (x < 0) boundary = 0;
+@@ -1244,6 +1378,9 @@ int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
  
  #if GENESIS_BATCHED_PLANES && GENESIS_NATIVE_COMPOSE
      if (batched_planes && !s_ws_bgdiag) {
@@ -3291,7 +5079,7 @@ index 353ada4..9b72a3e 100644
          gvdp_compose_span(out+content_start,plane_a+content_start,plane_b+content_start,
              s_spr_idx+content_start,s_spr_op+content_start,s_spr_hi+content_start,
              s_spr_shadow_op+content_start,s_spr_hilite_op+content_start,
-@@ -1252,6 +1265,9 @@ int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
+@@ -1252,6 +1389,9 @@ int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
              compose_private_planes(out+content_start,plane_a+content_start,plane_b+content_start,
                  private_a+content_start,private_b+content_start,
                  s_spr_op+content_start,s_spr_hi+content_start,content_block);
@@ -3302,10 +5090,27 @@ index 353ada4..9b72a3e 100644
      }
  #endif
 diff --git a/runner/video/genesis_vdp.h b/runner/video/genesis_vdp.h
-index 1695d09..d43a139 100644
+index 1695d09..1db7d39 100644
 --- a/runner/video/genesis_vdp.h
 +++ b/runner/video/genesis_vdp.h
-@@ -289,6 +289,9 @@ typedef struct GVDPRasterRow {
+@@ -102,6 +102,16 @@ typedef struct GVDP {
+     void              *colour_updated_user;
+ } GVDP;
+ 
++/* ---- Opt-in fast paths -----------------------------------------------------
++ * ARMv7 NEON row kernels with output and status identical to the reference
++ * renderer; other targets ignore them. Not hardware state. Without an explicit
++ * call, GENESIS_VDP_FAST_PLANES=1 and GENESIS_VDP_FAST_SPRITES=1 select them
++ * (default off). Set from the VDP owner thread before rendering. */
++#define GVDP_FAST_PLANES  1u
++#define GVDP_FAST_SPRITES 2u
++void gvdp_set_fast_paths(unsigned mask);
++unsigned gvdp_fast_paths(void);
++
+ /* ---- Lifecycle ------------------------------------------------------------ */
+ void gvdp_init(GVDP *v);
+ void gvdp_reset(GVDP *v);
+@@ -289,6 +299,9 @@ typedef struct GVDPRasterRow {
       * carry the existing source-palette-0 remap without losing priority. */
      uint8_t plane_a_private[GVDP_MAX_WIDTH], plane_b_private[GVDP_MAX_WIDTH];
      uint8_t sprite[GVDP_MAX_WIDTH], opaque[GVDP_MAX_WIDTH], high[GVDP_MAX_WIDTH];
@@ -3316,7 +5121,7 @@ index 1695d09..d43a139 100644
      uint32_t host_palette[GVDP_HOST_PALETTE_SIZE];
  } GVDPRasterRow;
 diff --git a/runner/video/genesis_vdp_compose.h b/runner/video/genesis_vdp_compose.h
-index 8d0cdbd..a5f61c0 100644
+index 8d0cdbd..8483016 100644
 --- a/runner/video/genesis_vdp_compose.h
 +++ b/runner/video/genesis_vdp_compose.h
 @@ -2,6 +2,12 @@
@@ -3332,7 +5137,7 @@ index 8d0cdbd..a5f61c0 100644
  
  /* Eight independent byte lanes, using only portable unsigned arithmetic.
   * Plane bytes carry index[5:0], opacity[6], priority[7]. Sprite flags are
-@@ -31,9 +37,42 @@ static inline void gvdp_compose_span(uint8_t *out,const uint8_t *plane_a,
+@@ -31,9 +37,58 @@ static inline void gvdp_compose_span(uint8_t *out,const uint8_t *plane_a,
      const uint8_t *high,const uint8_t *shadow_op,const uint8_t *hilite_op,
      int count,uint8_t backdrop,int shadow_mode)
  {
@@ -3343,8 +5148,24 @@ index 8d0cdbd..a5f61c0 100644
      while(count>=8) {
 +#if GENESIS_ARM_VDP_COMPOSE
 +        const uint8x8_t a = vld1_u8(plane_a), b = vld1_u8(plane_b);
-+        const uint8x8_t s = vld1_u8(sprite);
 +        const uint8x8_t so = vtst_u8(vld1_u8(opaque), vdup_n_u8(1));
++        if (!shadow_mode && !vget_lane_u64(vreinterpret_u64_u8(so), 0)) {
++            /* No sprite pixel in these lanes (so == 0 also zeroes the sprite
++             * high term): only the plane terms of the full chain remain. */
++            const uint8x8_t ao = vtst_u8(a, vdup_n_u8(0x40)), bo = vtst_u8(b, vdup_n_u8(0x40));
++            const uint8x8_t ah = vand_u8(ao, vtst_u8(a, vdup_n_u8(0x80)));
++            const uint8x8_t bh = vand_u8(bo, vtst_u8(b, vdup_n_u8(0x80)));
++            const uint8x8_t ac = vand_u8(a, vdup_n_u8(63)), bc = vand_u8(b, vdup_n_u8(63));
++            uint8x8_t pixel = vbsl_u8(bo, bc, vdup_n_u8(backdrop));
++            pixel = vbsl_u8(ao, ac, pixel);
++            pixel = vbsl_u8(bh, bc, pixel);
++            pixel = vbsl_u8(ah, ac, pixel);
++            vst1_u8(out, pixel);
++            out+=8;plane_a+=8;plane_b+=8;sprite+=8;opaque+=8;high+=8;
++            shadow_op+=8;hilite_op+=8;count-=8;
++            continue;
++        }
++        const uint8x8_t s = vld1_u8(sprite);
 +        const uint8x8_t sh = vtst_u8(vld1_u8(high), vdup_n_u8(1));
 +        const uint8x8_t ao = vtst_u8(a, vdup_n_u8(0x40)), bo = vtst_u8(b, vdup_n_u8(0x40));
 +        const uint8x8_t ap = vtst_u8(a, vdup_n_u8(0x80)), bp = vtst_u8(b, vdup_n_u8(0x80));
@@ -3375,7 +5196,7 @@ index 8d0cdbd..a5f61c0 100644
          uint64_t a=gvdp_compose_load(plane_a),b=gvdp_compose_load(plane_b);
          uint64_t s=gvdp_compose_load(sprite),so=gvdp_compose_load(opaque);
          uint64_t ah=((a&(a<<1))>>7)&one;
-@@ -65,6 +104,7 @@ static inline void gvdp_compose_span(uint8_t *out,const uint8_t *plane_a,
+@@ -65,6 +120,7 @@ static inline void gvdp_compose_span(uint8_t *out,const uint8_t *plane_a,
              pixel+=shade&(normal*UINT64_C(255));
          }
          memcpy(out,&pixel,sizeof pixel);
@@ -3383,6 +5204,352 @@ index 8d0cdbd..a5f61c0 100644
          out+=8;plane_a+=8;plane_b+=8;sprite+=8;opaque+=8;high+=8;
          shadow_op+=8;hilite_op+=8;count-=8;
      }
+diff --git a/runner/video/genesis_vdp_kernels.h b/runner/video/genesis_vdp_kernels.h
+new file mode 100644
+index 0000000..49415b9
+--- /dev/null
++++ b/runner/video/genesis_vdp_kernels.h
+@@ -0,0 +1,164 @@
++#ifndef GENESIS_VDP_KERNELS_H
++#define GENESIS_VDP_KERNELS_H
++/* Opt-in ARMv7 NEON row kernels. Every function works only on its arguments:
++ * no static or global state and no caches, so rows can be produced on any
++ * thread that holds stable VRAM and its own destination lanes for the call.
++ * Output is byte-identical to the reference paths in genesis_vdp.c. */
++#include "genesis_tile_row.h"
++#include <stdint.h>
++#include <string.h>
++
++#if GENESIS_ARM_TILE_ROWS
++
++/* Two pattern rows (four bytes each, in VRAM order) become sixteen nibbles:
++ * val[0] is the first tile, val[1] the second, both in screen order before
++ * horizontal flip. */
++static inline uint8x8x2_t gvdp_k_nibbles(uint8x8_t bytes)
++{
++    return vzip_u8(vshr_n_u8(bytes, 4), vand_u8(bytes, vdup_n_u8(15)));
++}
++
++/* Packed plane metadata: index[5:0], opacity[6], priority[7]. */
++static inline uint8x8_t gvdp_k_packed(uint8x8_t nibbles, unsigned entry)
++{
++    uint8x8_t attr = vdup_n_u8((uint8_t)(((entry >> 9) & 0x30) | ((entry >> 8) & 0x80)));
++    uint8x8_t opacity = vand_u8(vtst_u8(nibbles, nibbles), vdup_n_u8(0x40));
++    uint8x8_t packed = vorr_u8(vorr_u8(nibbles, opacity), attr);
++    if (entry & 0x800) packed = vrev64_u8(packed);
++    return packed;
++}
++
++/* Big-endian name-table word. Hardware word reads ignore address bit zero. */
++static inline unsigned gvdp_k_entry(const uint8_t *vram, uint16_t address)
++{
++    uint16_t word;
++    memcpy(&word, vram + (address & 0xFFFEu), sizeof word);
++    return __builtin_bswap16(word);
++}
++
++/* Address of the pattern row selected by a name-table entry: a multiple of
++ * four below 65536. */
++static inline unsigned gvdp_k_pattern(unsigned entry, unsigned fy, unsigned fy_mask,
++                                      unsigned tile_bytes)
++{
++    if (entry & 0x1000) fy ^= fy_mask;
++    return (uint16_t)((entry & 0x7ff) * tile_bytes + fy * 4);
++}
++
++static inline uint8x8_t gvdp_k_tile(const uint8_t *vram, unsigned entry, unsigned fy,
++                                    unsigned fy_mask, unsigned tile_bytes)
++{
++    uint32_t bits;
++    memcpy(&bits, vram + gvdp_k_pattern(entry, fy, fy_mask, tile_bytes), sizeof bits);
++    return gvdp_k_packed(gvdp_k_nibbles(vreinterpret_u8_u32(vdup_n_u32(bits))).val[0], entry);
++}
++
++/* One plane (or window) span. Writes exactly out[0..count-1]. `row_base` is the
++ * name-table address of the sampled tile row, `px_mask` the plane width in
++ * pixels minus one, `fy` the line inside the cell before vertical flip. */
++static inline void gvdp_k_plane_span(const uint8_t *vram, uint8_t *out, int count,
++    uint16_t row_base, unsigned px_mask, int px, unsigned fy, unsigned fy_mask,
++    unsigned tile_bytes)
++{
++    unsigned x = (unsigned)px & px_mask;
++    unsigned fx = x & 7u;
++    if (count <= 0) return;
++    if (fx) {
++        uint8_t tmp[8];
++        int n = 8 - (int)fx;
++        if (n > count) n = count;
++        unsigned e = gvdp_k_entry(vram, (uint16_t)(row_base + (x >> 3) * 2));
++        vst1_u8(tmp, gvdp_k_tile(vram, e, fy, fy_mask, tile_bytes));
++        for (int i = 0; i < n; ++i) out[i] = tmp[fx + (unsigned)i];
++        out += n; count -= n; x = (x + (unsigned)n) & px_mask;
++    }
++    while (count >= 16) {
++        unsigned e0 = gvdp_k_entry(vram, (uint16_t)(row_base + (x >> 3) * 2));
++        x = (x + 8u) & px_mask;
++        unsigned e1 = gvdp_k_entry(vram, (uint16_t)(row_base + (x >> 3) * 2));
++        x = (x + 8u) & px_mask;
++        uint32_t b0, b1;
++        memcpy(&b0, vram + gvdp_k_pattern(e0, fy, fy_mask, tile_bytes), sizeof b0);
++        memcpy(&b1, vram + gvdp_k_pattern(e1, fy, fy_mask, tile_bytes), sizeof b1);
++        uint32x2_t bits = vset_lane_u32(b1, vdup_n_u32(b0), 1);
++        uint8x8x2_t n = gvdp_k_nibbles(vreinterpret_u8_u32(bits));
++        vst1_u8(out, gvdp_k_packed(n.val[0], e0));
++        vst1_u8(out + 8, gvdp_k_packed(n.val[1], e1));
++        out += 16; count -= 16;
++    }
++    while (count >= 8) {
++        unsigned e = gvdp_k_entry(vram, (uint16_t)(row_base + (x >> 3) * 2));
++        vst1_u8(out, gvdp_k_tile(vram, e, fy, fy_mask, tile_bytes));
++        x = (x + 8u) & px_mask; out += 8; count -= 8;
++    }
++    if (count) {
++        uint8_t tmp[8];
++        unsigned e = gvdp_k_entry(vram, (uint16_t)(row_base + (x >> 3) * 2));
++        vst1_u8(tmp, gvdp_k_tile(vram, e, fy, fy_mask, tile_bytes));
++        for (int i = 0; i < count; ++i) out[i] = tmp[i];
++    }
++}
++
++/* Destination lanes of one sprite layer row. */
++typedef struct GVDPKSprites {
++    uint8_t *index, *opaque, *high, *owner, *shadow_op, *hilite_op;
++} GVDPKSprites;
++
++/* One fully inside native sprite cell row at column sx. `bits` holds its four
++ * VRAM bytes in memory order. `owner[x] != 0` marks an occupied pixel, so the
++ * first sprite wins; lanes of opaque pixels landing on occupied ones accumulate
++ * into the returned collision mask. `operators` is nonzero for palette 3 in
++ * shadow/highlight mode, where colours 14 and 15 modulate instead of drawing. */
++static inline uint8x8_t gvdp_k_sprite_cell(const GVDPKSprites *d, int sx, uint32_t bits,
++    unsigned hflip, unsigned palette_base, unsigned priority, unsigned owner,
++    unsigned operators, uint8x8_t collision)
++{
++    uint8x8_t n = gvdp_k_nibbles(vreinterpret_u8_u32(vdup_n_u32(bits))).val[0];
++    if (hflip) n = vrev64_u8(n);
++    uint8x8_t opaque = vtst_u8(n, n);
++    uint8x8_t old_owner = vld1_u8(d->owner + sx);
++    uint8x8_t drawn = vtst_u8(old_owner, old_owner);
++    collision = vorr_u8(collision, vand_u8(opaque, drawn));
++    uint8x8_t write = vbic_u8(opaque, drawn);
++    uint8x8_t colour = write;
++    if (operators) {
++        uint8x8_t one = vdup_n_u8(1);
++        uint8x8_t hilite = vand_u8(write, vceq_u8(n, vdup_n_u8(14)));
++        uint8x8_t shadow = vand_u8(write, vceq_u8(n, vdup_n_u8(15)));
++        vst1_u8(d->hilite_op + sx, vbsl_u8(hilite, one, vld1_u8(d->hilite_op + sx)));
++        vst1_u8(d->shadow_op + sx, vbsl_u8(shadow, one, vld1_u8(d->shadow_op + sx)));
++        colour = vbic_u8(write, vorr_u8(hilite, shadow));
++    }
++    vst1_u8(d->index + sx, vbsl_u8(colour, vorr_u8(n, vdup_n_u8((uint8_t)palette_base)),
++                                   vld1_u8(d->index + sx)));
++    vst1_u8(d->opaque + sx, vbsl_u8(colour, vdup_n_u8(1), vld1_u8(d->opaque + sx)));
++    vst1_u8(d->high + sx, vbsl_u8(write, vdup_n_u8((uint8_t)priority), vld1_u8(d->high + sx)));
++    vst1_u8(d->owner + sx, vbsl_u8(write, vdup_n_u8((uint8_t)owner), old_owner));
++    return collision;
++}
++
++/* A cell crossing the left or right edge of [0,total): run the same kernel on a
++ * window. Lanes outside the row start empty, cannot collide and are discarded. */
++static inline uint8x8_t gvdp_k_sprite_cell_clipped(const GVDPKSprites *d, int sx, int total,
++    uint32_t bits, unsigned hflip, unsigned palette_base, unsigned priority,
++    unsigned owner, unsigned operators, uint8x8_t collision)
++{
++    uint8_t window[6][8] = {{0}};
++    uint8_t *const rows[6] = { d->index, d->opaque, d->high, d->owner,
++                               d->shadow_op, d->hilite_op };
++    const GVDPKSprites local = { window[0], window[1], window[2],
++                                 window[3], window[4], window[5] };
++    int from = sx < 0 ? -sx : 0;
++    int to = total - sx < 8 ? total - sx : 8;
++    for (int r = 0; r < 6; ++r)
++        for (int i = from; i < to; ++i) window[r][i] = rows[r][sx + i];
++    uint8x8_t hit = gvdp_k_sprite_cell(&local, 0, bits, hflip, palette_base,
++                                       priority, owner, operators, vdup_n_u8(0));
++    for (int r = 0; r < 6; ++r)
++        for (int i = from; i < to; ++i) rows[r][sx + i] = window[r][i];
++    /* Outside lanes had no owner, so `hit` covers inside lanes only. */
++    return vorr_u8(collision, hit);
++}
++
++#endif /* GENESIS_ARM_TILE_ROWS */
++#endif
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 1463040..a181c6a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -41,6 +41,12 @@ foreach(_shadow_variant scalar batched packed hd)
+     endif()
+     add_test(NAME vdp_shadow_${_shadow_variant} COMMAND vdp_shadow_${_shadow_variant}_test)
+ endforeach()
++add_executable(vdp_fast_paths_test runtime/vdp_fast_paths_test.c
++    ../runner/video/genesis_vdp.c ../runner/video/genesis_raster_jobs.c)
++target_include_directories(vdp_fast_paths_test PRIVATE ../runner/video)
++target_compile_features(vdp_fast_paths_test PRIVATE c_std_11)
++target_compile_definitions(vdp_fast_paths_test PRIVATE GENESIS_BATCHED_PLANES=1 GENESIS_HD_JOBS=1)
++add_test(NAME vdp_fast_paths COMMAND vdp_fast_paths_test)
+ if(TARGET SDL2::SDL2)
+     add_executable(vdp_shadow_gpu_test runtime/vdp_shadow_highlight_test.c
+         ../runner/video/genesis_vdp.c ../runner/video/genesis_raster_jobs.c ../runner/video/genesis_hd_gpu.c)
+@@ -288,6 +294,14 @@ else()
+     target_link_libraries(audio_drc_test PRIVATE m)
+ endif()
+ add_test(NAME audio_drc COMMAND audio_drc_test)
++if(NOT MSVC)
++    find_package(Threads REQUIRED)
++    add_executable(audio_concurrent_test runtime/audio_concurrent_test.c)
++    target_include_directories(audio_concurrent_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
++    target_compile_options(audio_concurrent_test PRIVATE -UNDEBUG)
++    target_link_libraries(audio_concurrent_test PRIVATE Threads::Threads m)
++    add_test(NAME audio_concurrent COMMAND audio_concurrent_test)
++endif()
+ 
+ find_package(Python3 QUIET COMPONENTS Interpreter)
+ if(Python3_Interpreter_FOUND)
+diff --git a/tests/runtime/audio_concurrent_test.c b/tests/runtime/audio_concurrent_test.c
+new file mode 100644
+index 0000000..244deee
+--- /dev/null
++++ b/tests/runtime/audio_concurrent_test.c
+@@ -0,0 +1,138 @@
++/* Concurrent DRC publication: guarded room boundary, and a producer thread
++ * publishing while a consumer thread pulls. The source is a slow ramp whose
++ * value encodes its frame index, so a pull that read an overwritten slot
++ * (a value far from its neighbours) is detected. */
++#define RECOMP_AUDIO_DRC_IMPL
++#include "recomp_audio_drc.h"
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <math.h>
++#include <time.h>
++
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
++
++static rab_config config(void)
++{
++    rab_config c; rab_config_defaults(&c);
++    c.channels = 2; c.source_rate = 223721.0; c.host_rate = 48000.0;
++    c.preroll_ms = 200.0; c.stretch_enable = 1; c.stretch_limit_ms = 15.0;
++    return c;
++}
++
++static void boundary(void)
++{
++    rab_config c = config();
++    rab_bridge b; CHECK(!rab_init(&b, &c));
++    static float block[2 * 4096];
++    for (int frames = 1; frames <= 4096; frames *= 4) {
++        for (uint64_t fill = 0; fill < (uint64_t)b.cap; fill += 997) {
++            rab_reset(&b);
++            b.in_count = 1000000 + fill;
++            b.out_pos = 1000000.0;
++            __atomic_store_n(&b.out_floor_pub, (uint64_t)1000000, __ATOMIC_RELEASE);
++            uint64_t before = b.in_count;
++            int ok = rab_try_push_concurrent(&b, block, frames);
++            int room = fill + (uint64_t)frames + b.guard + 1u < (uint64_t)b.cap;
++            CHECK(ok == room);
++            CHECK(b.in_count == before + (ok ? (uint64_t)frames : 0));
++            if (ok) {
++                /* every overwritten slot is older than the guarded history */
++                uint64_t newest = before + (uint64_t)frames - 1;
++                CHECK(newest - (uint64_t)b.cap + b.guard < 1000000);
++            }
++        }
++    }
++    CHECK(rab_try_push_concurrent(&b, block, 0) == 0);
++    rab_free(&b);
++}
++
++static rab_bridge s_b;
++static volatile int s_done;
++static uint64_t s_published, s_fallbacks;
++static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
++#define STEP (1.0f / 8388608.0f)
++static double now_s(void)
++{
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
++    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
++}
++static double s_start;
++/* Sleep until `seconds` after start, in short slices (coarse host timers). */
++static void until(double seconds)
++{
++    while (now_s() - s_start < seconds) {
++        struct timespec t = {0, 500000L};
++        nanosleep(&t, NULL);
++    }
++}
++
++static void *producer(void *arg)
++{
++    (void)arg;
++    static float block[2 * 3729];
++    static int16_t s16[2 * 3729];
++    uint64_t index = 0;
++    for (int round = 0; round < 3000; ++round) {
++        int frames = 3700 + (round % 29);
++        for (int i = 0; i < frames; ++i) {
++            float v = (float)((index + (uint64_t)i) % 4000000u) * STEP;
++            block[2 * i] = block[2 * i + 1] = v;
++            s16[2 * i] = s16[2 * i + 1] = 0;
++        }
++        if (rab_try_push_concurrent(&s_b, block, frames)) ++s_published;
++        else {
++            pthread_mutex_lock(&s_lock);
++            if (!rab_try_push_prepared(&s_b, block, frames))
++                rab_push(&s_b, s16, frames);
++            pthread_mutex_unlock(&s_lock);
++            ++s_fallbacks;
++        }
++        index += (uint64_t)frames;
++        /* real time at the source rate, with a 40 ms stall now and then */
++        until((double)index / 223721.0 + ((round % 97 == 96) ? 0.04 : 0.0));
++    }
++    s_done = 1;
++    return NULL;
++}
++
++int main(void)
++{
++    boundary();
++    rab_config c = config();
++    c.dc_block_hz = 0.0;
++    CHECK(!rab_init(&s_b, &c));
++    s_start = now_s();
++    pthread_t thread;
++    CHECK(!pthread_create(&thread, NULL, producer, NULL));
++    static int16_t out[2 * 1024];
++    uint64_t pulls = 0, jumps = 0;
++    while (!s_done) {
++        pthread_mutex_lock(&s_lock);
++        rab_pull(&s_b, out, 1024);
++        pthread_mutex_unlock(&s_lock);
++        ++pulls;
++        /* The ramp rises by < 1 LSB per output frame here; a stale or torn
++         * slot appears as a jump of many LSBs between neighbours. Concealment
++         * loops and fades are bounded by the 15 ms limit, so only count. */
++        for (int i = 1; i < 1024; ++i) {
++            int d = out[2 * i] - out[2 * i - 2];
++            if (d > 64 || d < -64) ++jumps;
++        }
++        until((double)pulls * 1024.0 / 48000.0);
++    }
++    pthread_join(thread, NULL);
++    rab_stats st; rab_get_stats(&s_b, &st);
++    printf("concurrent pulls=%llu published=%llu fallbacks=%llu jumps=%llu underruns=%llu conceals=%llu overflow=%llu\n",
++           (unsigned long long)pulls, (unsigned long long)s_published,
++           (unsigned long long)s_fallbacks, (unsigned long long)jumps,
++           (unsigned long long)st.underrun_events, (unsigned long long)st.stretch_events,
++           (unsigned long long)st.overflow_drops);
++    CHECK(s_published > s_fallbacks);
++    /* Ramp wrap points (every 4M frames) and concealment wraps are the only
++     * legitimate discontinuities in this signal. */
++    CHECK(jumps < 64u * (st.stretch_events + 4u));
++    rab_free(&s_b);
++    puts("PASS concurrent DRC publication: guarded boundary and producer/consumer stress");
++    return 0;
++}
 diff --git a/tests/runtime/audio_drc_test.c b/tests/runtime/audio_drc_test.c
 index 7ad13d5..35b1d8d 100644
 --- a/tests/runtime/audio_drc_test.c
@@ -3609,3 +5776,306 @@ index c30895d..ad05a20 100644
      tick(2); CHECK(!input_script_player_mask(2) && input_script_player_mask(3)==32);
      tick(3);
      CHECK(!input_script_held_mask() && input_script_player_mask(1)==4);
+diff --git a/tests/runtime/run_vdp_render_diff.py b/tests/runtime/run_vdp_render_diff.py
+index 0ea9261..51e445c 100644
+--- a/tests/runtime/run_vdp_render_diff.py
++++ b/tests/runtime/run_vdp_render_diff.py
+@@ -43,7 +43,8 @@ SYMBOLS = [
+     "gvdp_set_host_sprites", "gvdp_rb_pending_stall", "gvdp_rb_set_pending_stall",
+     "gvdp_plane_implementation",
+     "gvdp_set_ext_tiles", "gvdp_set_ext_colors", "gvdp_ext_active",
+-    "gvdp_ext_line", "gvdp_ext_color", "gvdp_set_sprite_patterns_bank",
++    "gvdp_ext_line", "gvdp_ext_color", "gvdp_set_sprite_patterns_bank", "gvdp_ext_tiles",
++    "gvdp_set_fast_paths", "gvdp_fast_paths",
+     "gvdp_set_sprite_patterns", "gvdp_sprite_patterns", "gvdp_sprite_pattern_line", "gvdp_sprite_palette_line",
+ ]
+ 
+diff --git a/tests/runtime/vdp_fast_paths_test.c b/tests/runtime/vdp_fast_paths_test.c
+new file mode 100644
+index 0000000..0cb9f22
+--- /dev/null
++++ b/tests/runtime/vdp_fast_paths_test.c
+@@ -0,0 +1,283 @@
++/* Opt-in VDP fast paths against the reference renderer.
++ *
++ *   vdp_fast_paths_test                    differential cases (exit 0 = equal)
++ *   vdp_fast_paths_test --bench dump...    CPU time per frame for each mask
++ *
++ * A dump is a raw GVDP image written by the same build; host hook pointers are
++ * discarded on load. Fast paths exist on ARMv7 NEON; elsewhere both sides run
++ * the reference code and only the host expansion kernel differs. */
++#ifndef _POSIX_C_SOURCE
++#define _POSIX_C_SOURCE 199309L
++#endif
++#include "genesis_vdp.h"
++#include "genesis_frame_pixels.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++static uint32_t rng = 0x2545f491u;
++static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
++
++static GVDP s_scene, s_reference, s_candidate;
++static GVDPRasterRow s_row_reference, s_row_candidate;
++static unsigned long s_rows, s_collisions, s_overflows;
++
++static void put_word(GVDP *v, unsigned a, unsigned value)
++{
++    v->vram[a & 0xffffu] = (uint8_t)(value >> 8);
++    v->vram[(a + 1) & 0xffffu] = (uint8_t)value;
++}
++
++/* Sparse nibbles, empty rows and the shadow/highlight operator colours. */
++static void fill_vram(GVDP *v)
++{
++    for (unsigned i = 0; i < GVDP_VRAM_SIZE; i += 4) {
++        uint32_t bits = rnd(), kind = rnd() & 7u;
++        if (kind == 0) bits = 0;
++        else if (kind == 1) bits &= rnd() & rnd();
++        else if (kind == 2) bits |= (rnd() & 1u) ? 0xEEEEEEEEu & rnd() : 0xFFFFFFFFu & rnd();
++        else if (kind == 3) bits = 0x0E0F0E0Fu;
++        memcpy(v->vram + i, &bits, 4);
++    }
++}
++
++static void random_scene(GVDP *v)
++{
++    static const uint8_t sizes[] = { 0x00, 0x01, 0x03, 0x10, 0x11, 0x13, 0x30, 0x31, 0x33, 0x22 };
++    memset(v, 0, sizeof *v);
++    fill_vram(v);
++    for (int i = 0; i < GVDP_VSRAM_ENTRIES; i++) v->vsram[i] = (uint16_t)rnd();
++    int h40 = rnd() & 1u, im2 = !(rnd() & 7u), sh = rnd() & 1u;
++    v->reg[0x01] = (rnd() & 15u) ? 0x40 : 0;
++    v->reg[0x02] = (uint8_t)(rnd() & 0x38u);
++    v->reg[0x03] = (uint8_t)(rnd() & (h40 ? 0x3eu : 0x3fu));
++    v->reg[0x04] = (uint8_t)(rnd() & 7u);
++    v->reg[0x05] = (uint8_t)(rnd() & 0x7fu);
++    v->reg[0x07] = (uint8_t)(rnd() & 0x3fu);
++    v->reg[0x0B] = (uint8_t)((rnd() & 3u) | ((rnd() & 1u) ? 4 : 0));
++    v->reg[0x0C] = (uint8_t)((h40 ? 1 : 0) | (im2 ? 6 : 0) | (sh ? 8 : 0));
++    v->reg[0x0D] = (uint8_t)(rnd() & 0x3fu);
++    v->reg[0x10] = sizes[rnd() % sizeof sizes];
++    /* Windows: often off, otherwise every split position and direction. */
++    v->reg[0x11] = (rnd() & 1u) ? (uint8_t)(rnd() & 0x9fu) : 0;
++    v->reg[0x12] = (rnd() & 1u) ? (uint8_t)(rnd() & 0x9fu) : 0;
++    v->sprite_overflow = !(rnd() & 7u);
++    v->sprite_collision = !(rnd() & 3u);
++}
++
++/* A linked list crowded onto one row, including both edges and X=0 masks. */
++static void dense_sprites(GVDP *v, int line)
++{
++    unsigned sat = (unsigned)(v->reg[5] & 0x7f) << 9;
++    int im2 = ((v->reg[0x0C] >> 1) & 3) == 3;
++    unsigned count = 1 + rnd() % 80u;
++    int spread = rnd() & 1u;
++    for (unsigned i = 0; i < count; ++i) {
++        unsigned entry = sat + i * 8;
++        int y = line + (im2 ? 256 : 128) - (int)(rnd() % (spread ? 64u : 8u));
++        unsigned x;
++        switch (rnd() & 7u) {
++        case 0: x = 96 + rnd() % 48u; break;                 /* left edge  */
++        case 1: x = 376 + rnd() % 80u; break;                /* H32/H40    */
++        case 2: x = (rnd() & 7u) ? rnd() & 1023u : 0; break; /* mask, far  */
++        case 3: x = 440 + rnd() % 200u; break;               /* canvas     */
++        default: x = 128 + rnd() % 320u; break;
++        }
++        put_word(v, entry, (unsigned)y & 0x3ffu);
++        v->vram[(entry + 2) & 0xffffu] = (uint8_t)(rnd() & 0x0fu);
++        v->vram[(entry + 3) & 0xffffu] = (uint8_t)(i + 1 < count ? i + 1 : 0);
++        put_word(v, entry + 4, rnd() & 0xffffu);
++        put_word(v, entry + 6, x);
++    }
++}
++
++static int fail(const char *what, unsigned long test, unsigned mask, int line)
++{
++    fprintf(stderr, "%s differs: case=%lu mask=%u line=%d\n", what, test, mask, line);
++    return 1;
++}
++
++static int compare_row(unsigned long test, int line)
++{
++    static uint8_t reference[GVDP_MAX_WIDTH], candidate[GVDP_MAX_WIDTH];
++    memset(reference, 0xa5, sizeof reference);
++    s_reference = s_scene;
++    gvdp_set_fast_paths(0);
++    int width = gvdp_render_scanline(&s_reference, line, reference);
++    s_collisions += s_reference.sprite_collision && !s_scene.sprite_collision;
++    s_overflows += s_reference.sprite_overflow && !s_scene.sprite_overflow;
++    GVDP captured = s_scene;
++    memset(&s_row_reference, 0x5a, sizeof s_row_reference);
++    int deferred = gvdp_capture_scanline(&captured, line, &s_row_reference);
++    for (unsigned mask = 1; mask <= 3; ++mask) {
++        gvdp_set_fast_paths(mask);
++        s_candidate = s_scene;
++        memset(candidate, 0xa5, sizeof candidate);
++        if (gvdp_render_scanline(&s_candidate, line, candidate) != width ||
++            memcmp(reference, candidate, sizeof reference))
++            return fail("pixels", test, mask, line);
++        if (memcmp(&s_reference, &s_candidate, sizeof s_reference))
++            return fail("device state", test, mask, line);
++        s_candidate = s_scene;
++        gvdp_evaluate_scanline(&s_candidate, line);
++        if (memcmp(&s_reference, &s_candidate, sizeof s_reference))
++            return fail("discarded-row state", test, mask, line);
++        s_candidate = s_scene;
++        memset(&s_row_candidate, 0x5a, sizeof s_row_candidate);
++        if (gvdp_capture_scanline(&s_candidate, line, &s_row_candidate) != deferred ||
++            memcmp(&captured, &s_candidate, sizeof captured) ||
++            memcmp(&s_row_reference, &s_row_candidate, sizeof s_row_reference))
++            return fail("captured row", test, mask, line);
++    }
++    ++s_rows;
++    return 0;
++}
++
++static int run_cases(void)
++{
++    static const int extras[] = { 0, 0, 0, 8, 61, 96 };
++    static const int canvases[] = { 0, 0, 0, 426, 449, 512 };
++    for (unsigned long test = 0; test < 3000; ++test) {
++        random_scene(&s_scene);
++        gvdp_set_ws_extra(extras[rnd() % 6u]);
++        gvdp_set_ws_canvas(canvases[rnd() % 6u]);
++        gvdp_set_ws_bar_black(rnd() & 1u);
++        gvdp_set_bgdiag(!(rnd() & 15u));
++        gvdp_set_unlimited_sprites(!(rnd() & 7u));
++        int output = gvdp_output_height(&s_scene);
++        int line = (int)(rnd() % (unsigned)output);
++        if (rnd() & 7u) dense_sprites(&s_scene, line);
++        for (int step = 0; step < 4; ++step)
++            if (compare_row(test, (line + step * 3) % output)) return 1;
++    }
++    gvdp_set_unlimited_sprites(0);
++    /* Index expansion: every count, alignment and palette slot. */
++    static uint8_t indices[GVDP_MAX_WIDTH + 8];
++    static uint32_t palette[256], expected[GVDP_MAX_WIDTH + 8], actual[GVDP_MAX_WIDTH + 8];
++    for (unsigned i = 0; i < 256; ++i) palette[i] = rnd();
++    for (unsigned test = 0; test < 20000; ++test) {
++        int count = (int)(rnd() % (GVDP_MAX_WIDTH + 1u));
++        unsigned in = rnd() & 7u, out = rnd() & 7u;
++        for (unsigned i = 0; i < sizeof indices; ++i) indices[i] = (uint8_t)rnd();
++        memset(expected, 0x11, sizeof expected);
++        memset(actual, 0x11, sizeof actual);
++        if (count + (int)out > (int)(GVDP_MAX_WIDTH + 8)) count = GVDP_MAX_WIDTH;
++        for (int x = 0; x < count; ++x) expected[out + x] = palette[indices[in + x]];
++        genesis_pixels_expand_words(actual + out, indices + in, count, palette);
++        if (memcmp(expected, actual, sizeof expected)) return fail("expansion", test, 0, count);
++    }
++    printf("vdp fast paths: %lu rows x 3 masks matched pixels, state and captured rows "
++           "(%lu new collisions, %lu new overflows); 20000 expansions matched\n",
++           s_rows, s_collisions, s_overflows);
++    return 0;
++}
++
++static double now_ns(void)
++{
++#if defined(CLOCK_PROCESS_CPUTIME_ID)
++    struct timespec t;
++    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
++    return t.tv_sec * 1e9 + t.tv_nsec;
++#else
++    return clock() * (1e9 / CLOCKS_PER_SEC);
++#endif
++}
++
++static int order(const void *a, const void *b)
++{
++    double x = *(const double *)a, y = *(const double *)b;
++    return x < y ? -1 : x > y;
++}
++
++#define BENCH_PASSES 9
++enum { WORK_RENDER, WORK_SPRITES, WORK_EXPAND };
++static double bench_pass(const GVDP *frames, int count, int work, unsigned mask, int repeats)
++{
++    static uint8_t row[GVDP_MAX_WIDTH];
++    static uint32_t argb[GVDP_MAX_WIDTH], palette[256];
++    static volatile uint32_t sink; (void)sink;
++    static GVDP v;
++    for (unsigned i = 0; i < 256; ++i) palette[i] = i * 0x01020304u;
++    gvdp_set_fast_paths(mask);
++    double total = 0;
++    for (int f = 0; f < count; ++f) {
++        v = frames[f];
++        int height = gvdp_output_height(&v), width = gvdp_active_width(&v);
++        if (work == WORK_EXPAND) gvdp_render_scanline(&v, height / 2, row);
++        double start = now_ns();
++        for (int r = 0; r < repeats; ++r) for (int line = 0; line < height; ++line) {
++            if (work == WORK_RENDER) gvdp_render_scanline(&v, line, row);
++            else if (work == WORK_SPRITES) gvdp_evaluate_scanline(&v, line);
++            else {
++                if (mask) genesis_pixels_expand_words(argb, row, width, palette);
++                else for (int x = 0; x < width; ++x) argb[x] = palette[row[x]];
++                __asm__ __volatile__("" : : "r"(argb) : "memory");
++            }
++        }
++        total += now_ns() - start;
++        sink = row[0] + argb[0] + v.sprite_collision;
++    }
++    return total / ((double)count * repeats);
++}
++
++static int bench(int count, char **paths)
++{
++    GVDP *frames = calloc((size_t)count, sizeof *frames);
++    if (!frames) return 2;
++    for (int i = 0; i < count; ++i) {
++        FILE *f = fopen(paths[i], "rb");
++        if (!f || fread(&frames[i], sizeof frames[i], 1, f) != 1) {
++            fprintf(stderr, "cannot read %s\n", paths[i]);
++            return 2;
++        }
++        fclose(f);
++        frames[i].bus_read = NULL;
++        frames[i].colour_updated = NULL;
++        GVDP v = frames[i];
++        unsigned reg1 = v.reg[1], on_line = 0;
++        for (unsigned s = 0, link = 0; s < 80; ++s) {
++            unsigned e = (((v.reg[5] & 0x7f) << 9) + link * 8) & 0xffffu;
++            ++on_line;
++            link = v.vram[(e + 3) & 0xffffu] & 0x7f;
++            if (!link) break;
++        }
++        printf("[dump] %s display=%u width=%d sat=%u hscroll_mode=%u vscroll_2cell=%u sh=%u window=%02x/%02x\n",
++               paths[i], (reg1 >> 6) & 1u, gvdp_screen_width(&v), on_line, v.reg[11] & 3u,
++               (v.reg[11] >> 2) & 1u, (v.reg[12] >> 3) & 1u, v.reg[17], v.reg[18]);
++    }
++    static const struct { const char *name; int work; unsigned mask; } cases[] = {
++        { "render reference", WORK_RENDER, 0 }, { "render planes", WORK_RENDER, 1 },
++        { "render sprites", WORK_RENDER, 2 }, { "render both", WORK_RENDER, 3 },
++        { "sprites reference", WORK_SPRITES, 0 }, { "sprites fast", WORK_SPRITES, 2 },
++        { "expand reference", WORK_EXPAND, 0 }, { "expand words", WORK_EXPAND, 1 },
++    };
++    enum { CASES = sizeof cases / sizeof cases[0] };
++    static double samples[CASES][BENCH_PASSES];
++    for (int pass = 0; pass < BENCH_PASSES; ++pass)
++        for (int i = 0; i < CASES; ++i) {
++            int c = (pass & 1) ? CASES - 1 - i : i;
++            samples[c][pass] = bench_pass(frames, count, cases[c].work, cases[c].mask, 4);
++        }
++    for (int c = 0; c < CASES; ++c) {
++        qsort(samples[c], BENCH_PASSES, sizeof **samples, order);
++        printf("[bench] %-18s median_us_per_frame=%.1f min=%.1f max=%.1f\n", cases[c].name,
++               samples[c][BENCH_PASSES / 2] / 1000, samples[c][0] / 1000,
++               samples[c][BENCH_PASSES - 1] / 1000);
++    }
++    /* Real frames must also agree row by row. */
++    for (int i = 0; i < count; ++i) {
++        s_scene = frames[i];
++        for (int line = 0; line < gvdp_output_height(&s_scene); ++line)
++            if (compare_row((unsigned long)i, line)) return 1;
++    }
++    printf("[bench] %lu real rows matched\n", s_rows);
++    free(frames);
++    return 0;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc > 2 && !strcmp(argv[1], "--bench")) return bench(argc - 2, argv + 2);
++    return run_cases();
++}

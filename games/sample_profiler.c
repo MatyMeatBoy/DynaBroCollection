@@ -6,7 +6,14 @@
  * no I/O. tools/sample_profile_report.py resolves the dump against the exact
  * binary with llvm-symbolizer. Off by default: no timer, no handler. */
 #if defined(__linux__)
-#define _GNU_SOURCE
+#define _GNU_SOURCE   /* before any system header */
+#endif
+#include <stdint.h>
+/* Optional guest program counter published by the game adapter (every
+ * platform links it; only the Linux sampler reads it). */
+const volatile uint32_t *dyna_sample_guest_pc;
+
+#if defined(__linux__)
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,8 +25,6 @@
 #include <stdint.h>
 
 typedef struct { uint32_t tid, pc, lr, guest; } Sample;
-/* Optional guest program counter published by the game adapter. */
-const volatile uint32_t *dyna_sample_guest_pc;
 enum { SAMPLE_CAP = 4u << 20 };   /* 48 MiB: >1 hour at 1 kHz */
 static Sample *s_samples;
 static volatile uint32_t s_count, s_dropped;
@@ -98,6 +103,4 @@ static void sample_profiler_start(void)
     atexit(dump);
     setitimer(ITIMER_PROF, &t, NULL);
 }
-#else
-typedef int dyna_sample_profiler_unavailable;
 #endif
