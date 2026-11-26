@@ -13,4 +13,7 @@ void dyna_achievement_ui_input(int semantic,int down,int repeat);
 /* Compose on host ARGB8888 pixels after the guest pixel pipeline. */
 void dyna_achievement_ui_render(uint32_t *pixels,int w,int h,int pitch_bytes);
 void dyna_achievement_ui_reset(void);
+/* A text toast from another source (RetroAchievements), shown for 5 s after
+ * any local unlock toast. */
+void dyna_achievement_ui_notify(const char *heading,const char *title,const char *detail);
 #endif

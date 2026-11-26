@@ -2,6 +2,7 @@
 #include "achievements.h"
 #include "achievement_ui.h"
 #include "achievement_smoke.h"
+#include "ra_session.h"
 #include "db1_achievement_events.h"
 #include "db2_achievement_events.h"
 #include "genesis_runtime.h"
@@ -46,6 +47,7 @@ void dyna_achievement_session_init(const char *settings,int second) {
     SDL_free(base);
     dyna_achievement_ui_init(n>=0 && n<(int)sizeof root?root:"");
     dyna_achievement_smoke_init();
+    dyna_ra_session_init(settings);
     if(!registered){atexit(flush_exit);registered=1;}
     dyna_achievement_session_reset();
 }
@@ -55,10 +57,12 @@ void dyna_achievement_session_reset(void) {
 void dyna_achievement_session_diagnostic(void){
     if(dyna_achievement_tracking && rl_ach_connected())rl_ach_casual("diagnostic");
     dyna_achievement_tracking=0;
+    dyna_ra_session_invalidate("Diagnostic replay or scripted input: RetroAchievements stopped.");
     dyna_achievement_session_reset();
 }
 void dyna_achievement_session_save_loaded(void) {
     dyna_achievement_session_reset();
+    dyna_ra_session_state_loaded();
     if(rl_ach_connected())rl_ach_save_loaded();
 }
 void dyna_achievement_session_sram_loaded(const char *path,const uint8_t *data,size_t size,int loaded) {
@@ -89,6 +93,10 @@ void dyna_achievement_session_observe(uint32_t pc) {
 }
 void dyna_achievement_session_frame(uint64_t frame) {
     if(rl_ach_connected())rl_ach_frame();
+    /* Replays and scripts also stop RetroAchievements before evaluation. */
+    if(dyna_achievement_tracking && (input_script_active() || genesis_replay_playing()))
+        dyna_achievement_session_diagnostic();
+    dyna_ra_session_frame(dyna_achievement_tracking);
     dyna_achievement_smoke_frame(frame);
     (void)dyna_achievements_flush();
 }

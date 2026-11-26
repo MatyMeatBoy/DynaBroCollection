@@ -22,6 +22,11 @@ static int opened;
 static size_t selected,first;
 static uint64_t toast_start;
 static uint32_t toast_id;
+/* Text toasts (RetroAchievements): a small queue behind the local toast. */
+typedef struct {char heading[32],title[128],detail[192];} Note;
+static Note notes[4];
+static unsigned note_head,note_count;
+static uint64_t note_start;
 #define INK 0xffe7f1fbu
 #define MUTED 0xff99b1c8u
 #define BLUE 0xff5acdf5u
@@ -116,12 +121,23 @@ static void poll_toast(void){
     if(opened)return;
     if(toast_id&&SDL_GetTicks64()-toast_start>=5000)toast_id=0;
     if(!toast_id){DynaAchievementUnlock event;if(dyna_achievements_pop_unlock(&event)){toast_id=event.id;toast_start=SDL_GetTicks64();}}
+    if(!toast_id&&note_count){
+        if(!note_start)note_start=SDL_GetTicks64();
+        else if(SDL_GetTicks64()-note_start>=5000){note_head=(note_head+1)%4;--note_count;note_start=note_count?SDL_GetTicks64():0;}
+    }
 }
-void dyna_achievement_ui_reset(void){DynaAchievementUnlock discarded;while(dyna_achievements_pop_unlock(&discarded)){}opened=0;selected=first=0;toast_id=0;toast_start=0;free_badges();}
+void dyna_achievement_ui_notify(const char *heading,const char *title,const char *detail){
+    if(note_count==4){note_head=(note_head+1)%4;--note_count;note_start=0;}
+    unsigned slot=(note_head+note_count++)%4;
+    snprintf(notes[slot].heading,sizeof notes[slot].heading,"%s",heading?heading:"");
+    snprintf(notes[slot].title,sizeof notes[slot].title,"%s",title?title:"");
+    snprintf(notes[slot].detail,sizeof notes[slot].detail,"%s",detail?detail:"");
+}
+void dyna_achievement_ui_reset(void){DynaAchievementUnlock discarded;while(dyna_achievements_pop_unlock(&discarded)){}note_head=note_count=0;note_start=0;opened=0;selected=first=0;toast_id=0;toast_start=0;free_badges();}
 void dyna_achievement_ui_init(const char *assets_root){dyna_achievement_ui_reset();if(snprintf(root,sizeof root,"%s",assets_root?assets_root:"")>=(int)sizeof root)root[0]=0;}
 void dyna_achievement_ui_open(void){opened=1;size_t n=dyna_achievements_count();if(selected>=n)selected=0;}
 int dyna_achievement_ui_is_open(void){return opened;}
-int dyna_achievement_ui_active(void){poll_toast();return opened||toast_id!=0;}
+int dyna_achievement_ui_active(void){poll_toast();return opened||toast_id!=0||note_count!=0;}
 void dyna_achievement_ui_input(int semantic,int down,int repeat){
     if(!down)return;
     if(semantic==0&&!repeat){opened=!opened;return;}
@@ -138,7 +154,15 @@ void dyna_achievement_ui_render(uint32_t *pixels,int w,int h,int pitch_bytes){
     if(!pixels||w<96||h<96||w>8192||h>8192||pitch_bytes<0||pitch_bytes%4||pitch_bytes/4<w)return;
     poll_toast();Canvas c={pixels,w,h,pitch_bytes/4};
     if(!opened){
-        const DynaAchievementItem *item=toast_id?find_id(toast_id):NULL;if(!item)return;
+        const DynaAchievementItem *item=toast_id?find_id(toast_id):NULL;
+        if(!item){
+            if(toast_id||!note_count)return;
+            const Note *n=&notes[note_head];
+            int width=w-16;if(width>312)width=312;int x=(w-width)/2;
+            bubble(&c,x,8,width,54,0xff304b62u);bubble(&c,x+1,9,width-2,52,0xff122130u);
+            text(&c,x+10,15,width-20,n->heading,GOLD);text(&c,x+10,27,width-20,n->title,INK);
+            wrapped(&c,x+10,39,width-20,n->detail,2,MUTED);return;
+        }
         int width=w-16;if(width>312)width=312;int x=(w-width)/2;
         bubble(&c,x,8,width,54,0xff304b62u);bubble(&c,x+1,9,width-2,52,0xff122130u);
         draw_badge(&c,x+9,19,30,item,1);text(&c,x+48,17,width-58,"ACHIEVEMENT UNLOCKED",GOLD);

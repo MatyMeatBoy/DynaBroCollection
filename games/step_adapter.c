@@ -24,6 +24,7 @@
 #include "achievement_session.h"
 #include "achievement_ui.h"
 #include "achievement_smoke.h"
+#include "ra_session.h"
 #include DYNA_LANGUAGE_HEADER
 #ifndef DYNA_CHAIN_DEFAULT
 #define DYNA_CHAIN_DEFAULT 0
@@ -470,6 +471,8 @@ static void entry(void) {
     cached_lookup=!lookup||strcmp(lookup,"binary");
     dyna_step_cache_clear();
     char error[160];
+    /* RetroAchievements identifies the untranslated cartridge (whole-file MD5). */
+    dyna_ra_session_rom(g_rom,DYNA_SIZE);
     if(!dyna_language_apply(g_rom,DYNA_SIZE,&DYNA_LANGUAGE_IMAGE,dyna_language_english(),error,sizeof error)) {
         fprintf(stderr,"[language] %s\n",error);abort();
     }

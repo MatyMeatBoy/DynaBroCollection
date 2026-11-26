@@ -221,6 +221,29 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/generated/db2step/db2step_module.c")
 endif()
 
 add_subdirectory(third_party/recomp-achievements/sdk)
+# RetroAchievements (rcheevos rc_client). Off until each set is validated on
+# its platform; Windows has the HTTPS transport. Every rcheevos symbol is
+# renamed to dyna_* (third_party/rcheevos/dyna_rc_prefix.h) so it can share
+# executables with the RecompAchievements SDK's own modified runtime.
+option(DYNA_RETROACHIEVEMENTS "Build the RetroAchievements client" OFF)
+if(DYNA_RETROACHIEVEMENTS)
+    set(_rc "${CMAKE_SOURCE_DIR}/third_party/rcheevos/src")
+    file(GLOB _rc_sources "${_rc}/rcheevos/*.c" "${_rc}/rapi/*.c" "${_rc}/rhash/*.c")
+    list(FILTER _rc_sources EXCLUDE REGEX "/(cdreader|hash_disc|hash_zip|hash_encrypted|aes)[.]c$")
+    add_library(dyna_rcheevos STATIC ${_rc_sources} "${_rc}/rc_client.c" "${_rc}/rc_compat.c"
+        "${_rc}/rc_util.c" "${_rc}/rc_version.c" games/dyna_ra.c)
+    target_include_directories(dyna_rcheevos PUBLIC "${CMAKE_SOURCE_DIR}/third_party/rcheevos/include"
+        "${CMAKE_SOURCE_DIR}/third_party/rcheevos" PRIVATE "${_rc}" games)
+    target_compile_definitions(dyna_rcheevos PUBLIC RC_CLIENT_SUPPORTS_HASH RC_HASH_NO_DISC
+        RC_HASH_NO_ENCRYPTED RC_HASH_NO_ZIP)
+    target_compile_options(dyna_rcheevos PRIVATE
+        "$<$<C_COMPILER_ID:MSVC>:/FIdyna_rc_prefix.h>" "$<$<NOT:$<C_COMPILER_ID:MSVC>>:SHELL:-include dyna_rc_prefix.h>")
+    set_target_properties(dyna_rcheevos PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(dyna_rcheevos PRIVATE SDL2::SDL2)
+    if(WIN32)
+        target_link_libraries(dyna_rcheevos PUBLIC winhttp crypt32)
+    endif()
+endif()
 set_target_properties(rl_achievements PROPERTIES POSITION_INDEPENDENT_CODE ON)
 set_source_files_properties(games/achievement_session.c PROPERTIES COMPILE_DEFINITIONS "DYNA_VERSION=\"${PROJECT_VERSION}\"")
 add_custom_target(DynaAchievementAssets
@@ -232,7 +255,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_executable(DynaRecompAchievementSessionTest tests/recomp_achievement_session_test.c
-            games/achievement_session.c games/achievements.c
+            games/achievement_session.c games/achievements.c games/ra_session.c
             games/db1_achievement_events.c games/db2_achievement_events.c)
         target_include_directories(DynaRecompAchievementSessionTest PRIVATE games "${RUNNER_ROOT}" "${RUNNER_ROOT}/include"
             "${RUNNER_ROOT}/video" "${RUNNER_ROOT}/external/clowncommon" "${RUNNER_ROOT}/external/superzazu")
@@ -246,11 +269,19 @@ if(NOT CMAKE_CROSSCOMPILING)
             "$<TARGET_FILE:DynaRecompAchievementSessionTest>" "${PROJECT_VERSION}" "${CMAKE_BINARY_DIR}/assets/recomp-achievements")
     endif()
 endif()
+add_executable(DynaRaSessionTest tests/ra_session_test.c games/ra_session.c)
+target_include_directories(DynaRaSessionTest PRIVATE games)
+target_compile_options(DynaRaSessionTest PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-UNDEBUG> $<$<C_COMPILER_ID:MSVC>:/UNDEBUG>)
+add_test(NAME ra_session_memory_map COMMAND DynaRaSessionTest)
 foreach(_game IN ITEMS DynaBrothers1AOT DynaBrothers2AOT)
     if(TARGET ${_game})
         target_sources(${_game} PRIVATE games/language_patch.c games/language_settings.c games/controller_profiles.c games/step_lookup.c games/viewport.c)
         target_sources(${_game} PRIVATE games/achievement_session.c games/achievement_ui.c games/achievement_smoke.c games/achievements.c
-            games/db1_achievement_events.c games/db2_achievement_events.c)
+            games/db1_achievement_events.c games/db2_achievement_events.c games/ra_session.c)
+        if(DYNA_RETROACHIEVEMENTS)
+            target_compile_definitions(${_game} PRIVATE DYNA_RETROACHIEVEMENTS=1)
+            target_link_libraries(${_game} PRIVATE dyna_rcheevos)
+        endif()
         target_include_directories(${_game} PRIVATE games generated/language)
         target_link_libraries(${_game} PRIVATE rl_achievements)
         add_dependencies(${_game} DynaAchievementAssets)
