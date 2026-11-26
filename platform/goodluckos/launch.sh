@@ -56,7 +56,7 @@ if [ -z "${DYNA_R36S_PROFILE_DIR:-}" ] && [ -z "${DYNA_GOODLUCKOS_BINARY:-}" ]; 
     export DYNA_DB2_VDP_POLL_BATCHES="${DYNA_DB2_VDP_POLL_BATCHES:-1}"
     # The feedback replay hashes the whole machine every frame; off on the
     # handheld (GENESIS_REPLAY_RECORD=1 restores it for bug reports).
-    export GENESIS_REPLAY_RECORD="${GENESIS_REPLAY_RECORD:-0}"
+    export GENESIS_REPLAY_RECORD="${GENESIS_REPLAY_RECORD:-1}"
     # The GA36 panel (one ~55 Hz mode) blocks every present until its next
     # refresh; skip presenting late frames so the game keeps 59.92 Hz.
     export GENESIS_PRESENT_DROP="${GENESIS_PRESENT_DROP:-1}"

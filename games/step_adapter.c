@@ -595,6 +595,10 @@ static void runtime_defaults(void){
      * (GA36 ~55 Hz), and no per-frame feedback replay hashing. */
     default_env("GENESIS_PRESENT_DROP","1");
     default_env("GENESIS_REPLAY_RECORD","0");
+    /* GA36: 25 ms with a 256-sample block played 0 gaps (50 ms/1024 also 0),
+     * cutting sound-to-picture latency from ~52 ms to ~22 ms. */
+    default_env("GENESIS_AUDIO_TARGET_MS","30");
+    default_env("GENESIS_AUDIO_DEVICE_SAMPLES","256");
 #endif
 }
 static void settings(const char *path){

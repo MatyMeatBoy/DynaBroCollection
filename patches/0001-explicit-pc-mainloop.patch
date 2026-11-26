@@ -4794,14 +4794,14 @@ index bfbe22d..1e09467 100644
  }
  
 diff --git a/runner/video/genesis_tile_row.h b/runner/video/genesis_tile_row.h
-index b4d40da..03b1ac3 100644
+index b4d40da..36ae0f7 100644
 --- a/runner/video/genesis_tile_row.h
 +++ b/runner/video/genesis_tile_row.h
 @@ -2,6 +2,12 @@
  #define GENESIS_TILE_ROW_H
  #include <stdint.h>
  #include <string.h>
-+#if defined(__arm__) && defined(__ARM_NEON) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
++#if (defined(__arm__) || defined(__aarch64__)) && defined(__ARM_NEON) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 +#include <arm_neon.h>
 +#define GENESIS_ARM_TILE_ROWS 1
 +#else
@@ -5160,14 +5160,14 @@ index 1695d09..1db7d39 100644
      uint32_t host_palette[GVDP_HOST_PALETTE_SIZE];
  } GVDPRasterRow;
 diff --git a/runner/video/genesis_vdp_compose.h b/runner/video/genesis_vdp_compose.h
-index 8d0cdbd..8483016 100644
+index 8d0cdbd..6116068 100644
 --- a/runner/video/genesis_vdp_compose.h
 +++ b/runner/video/genesis_vdp_compose.h
 @@ -2,6 +2,12 @@
  #define GENESIS_VDP_COMPOSE_H
  #include <stdint.h>
  #include <string.h>
-+#if defined(__arm__) && defined(__ARM_NEON)
++#if (defined(__arm__) || defined(__aarch64__)) && defined(__ARM_NEON)
 +#include <arm_neon.h>
 +#define GENESIS_ARM_VDP_COMPOSE 1
 +#else

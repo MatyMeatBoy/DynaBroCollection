@@ -70,6 +70,8 @@ def main():
         put(archive, ROOT / "games/db1/scenes/r36s-normal1-battle.input",
             f"{FOLDER}/debug/r36s-normal1-battle.input", text_file=True)
         put(archive, args.screenshot, f"{FOLDER}/screenshot.png")
+        # RetroAchievements: link the card from a PC (account, sets, badges, queued unlocks).
+        put(archive, ROOT / "tools/ra_card_link.py", f"{FOLDER}/ra_card_link.py", text_file=True)
         for name in (*PROGRAMS, *LIBRARIES, "THIRD_PARTY_NOTICES.md"):
             put(archive, args.stage / name, f"{FOLDER}/{name}", executable=name in PROGRAMS)
         for directory in required_dirs:

@@ -29,6 +29,15 @@ def diag_tapes(folder):
         yield tape, name
 
 
+ACCOUNT_TEMPLATE = ("# Cuenta de RetroAchievements para Dyna Brothers.\r\n"
+    "# Escribe usuario y contrasena y abre Vincular-RetroAchievements-Dyna.bat en el PC.\r\n"
+    "# La contrasena se borra de este archivo despues de usarla.\r\nusuario=\r\ncontrasena=\r\n")
+LINK_BAT = ("@echo off\r\n"
+    "rem Vincula esta tarjeta con RetroAchievements para Dyna Brothers 1 y 2 desde el PC.\r\n"
+    "python \"%~dp0ports\\dynabrocollection\\ra_card_link.py\" \"%~d0/\"\r\n"
+    "if errorlevel 9009 echo No se encontro Python. Instala Python 3 desde python.org.\r\npause\r\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
@@ -90,6 +99,8 @@ def main():
     entries = [(platform / name, name, name.endswith(".sh")) for name in ("launch.sh", "README.md")]
     entries.append((args.stage / "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md", False))
     entries.append((ROOT / "platform/r36s/collect-debug.sh", "debug/collect.sh", True))
+    # RetroAchievements: link the card from a PC (account, sets, badges, queued unlocks).
+    entries.append((ROOT / "tools/ra_card_link.py", "ra_card_link.py", False))
     if args.device_diagnostics:
         entries.append((platform / "profile.sh", "profile.sh", True))
         entries.append((platform / "profile-raster.sh", "profile-raster.sh", True))
@@ -141,6 +152,8 @@ def main():
                     menu.write_text(menu_text, encoding="utf-8")
                 put(archive, menu, f".local/share/applications/{name}", text_file=True)
             archive.writestr(f"{port}/roms/", "")
+            archive.writestr(f"{port}/retroachievements_cuenta.txt", ACCOUNT_TEMPLATE)
+            archive.writestr("Vincular-RetroAchievements-Dyna.bat", LINK_BAT)
             for path, name, executable in entries:
                 put(archive, path, f"{port}/{name}", executable=executable,
                     text_file=path.suffix in {".sh", ".md", ".input", ".cases"})
