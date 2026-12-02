@@ -27,10 +27,14 @@ cmake -S . -B build/r36s/game -G Ninja \
   -DDYNA_SDL_RUNTIME_LICENSES="$SDL2_LICENSE;$SDL3_LICENSE"
 cmake --build build/r36s/game --target DynaBroCollection
 cmake --install build/r36s/game --prefix build/r36s/stage --strip
+bash platform/r36s/build-drm-refresh.sh
+install -D -m 755 build/r36s-tools/drm-refresh build/r36s/stage/tools/drm-refresh
 python tools/package_r36s.py build/r36s/stage releases/DynaBrothers-v0.5.5-r36s-arm64-alpha3.zip \
   --screenshot /path/to/screenshot-640x480.png
 ```
 
 Consulta las guías de [entorno de compilación](https://portmaster.games/contribute/porting/build-environments/) y [empaquetado](https://portmaster.games/contribute/porting/packaging/) de PortMaster. La prueba en QEMU permite verificar el ejecutable AArch64 y las rutas de arranque con drivers SDL simulados. En una R36S física quedan por comprobar el panel, el mando, el dispositivo de audio y los tiempos de cuadro.
+
+`tools/drm-refresh` permite que `launch.sh` cambie la pantalla al modo más cercano a 60 Hz mientras dura la partida y restaure el modo anterior al salir. En la R36H, el panel arranca a 77 Hz y también ofrece un modo de 59,94 Hz. Para desactivarlo, define `DYNA_PANEL_HZ=off`.
 
 La [guía de depuración](../../docs/r36s-debug.md) documenta los controles, la reproducción de problemas y la recopilación de logs.

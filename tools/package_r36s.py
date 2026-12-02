@@ -16,6 +16,8 @@ FOLDER = "dynabrocollection"
 LAUNCHERS = ("Dyna Brothers.sh", "Dyna Brothers 2 Special.sh")
 PROGRAMS = ("DynaBrothers1AOT", "DynaBrothers2AOT")
 LIBRARIES = ("lib/libSDL2-2.0.so.0", "lib/libSDL3.so.0")
+# Built by platform/r36s/build-drm-refresh.sh; launch.sh uses it to play at ~60 Hz on multi-mode panels.
+TOOLS = ("tools/drm-refresh",)
 
 
 def audit_elf(path, readelf):
@@ -53,7 +55,7 @@ def main():
     png = args.screenshot.read_bytes()
     if png[:8] != b"\x89PNG\r\n\x1a\n" or struct.unpack(">II", png[16:24]) != (640, 480):
         parser.error("the screenshot must be a 640x480 PNG")
-    for name in (*PROGRAMS, *LIBRARIES):
+    for name in (*PROGRAMS, *LIBRARIES, *TOOLS):
         print(audit_elf(args.stage / name, args.readelf))
     required_dirs = [args.stage / name for name in ("assets", "licenses")]
     if any(not path.is_dir() for path in required_dirs):
@@ -72,8 +74,8 @@ def main():
         put(archive, args.screenshot, f"{FOLDER}/screenshot.png")
         # RetroAchievements: link the card from a PC (account, sets, badges, queued unlocks).
         put(archive, ROOT / "tools/ra_card_link.py", f"{FOLDER}/ra_card_link.py", text_file=True)
-        for name in (*PROGRAMS, *LIBRARIES, "THIRD_PARTY_NOTICES.md"):
-            put(archive, args.stage / name, f"{FOLDER}/{name}", executable=name in PROGRAMS)
+        for name in (*PROGRAMS, *LIBRARIES, *TOOLS, "THIRD_PARTY_NOTICES.md"):
+            put(archive, args.stage / name, f"{FOLDER}/{name}", executable=name in PROGRAMS or name in TOOLS)
         for directory in required_dirs:
             for path in sorted(directory.rglob("*")):
                 if path.is_file():

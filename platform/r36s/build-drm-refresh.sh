@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build drm-refresh for aarch64 (WSL, root). Output: build/r36s-tools/drm-refresh
 set -e
-S=${SYSROOT:-/root/ort2-arm64-sysroot}
+S=${SYSROOT:-${DYNA_R36S_SYSROOT:-/root/ort2-arm64-sysroot}}
 GCC=$(ls -d "$S"/usr/lib/gcc/aarch64-linux-gnu/* | sort -V | tail -1)
 cd "$(dirname "$0")"
 mkdir -p ../../build/r36s-tools
