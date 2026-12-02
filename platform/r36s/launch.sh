@@ -49,7 +49,24 @@ export SDL_VIDEO_DRIVER="${SDL_VIDEO_DRIVER:-kmsdrm}"
 export SDL_AUDIO_DRIVER="${SDL_AUDIO_DRIVER:-alsa}"
 
 if command -v pm_platform_helper >/dev/null 2>&1; then pm_platform_helper "$program"; fi
+
+# Panels with several refresh modes (R36H: 77 Hz and 59.7 Hz) judder or tear a
+# 59.92 Hz game at the higher rate. Switch to the nearest listed ~60 Hz mode for
+# this session only and put the previous mode back on exit. DYNA_PANEL_HZ=off skips it.
+refresh_tool="$GAMEDIR/tools/drm-refresh"
+refresh_state="/tmp/dynabro-drm-mode.state"
+refresh_run=""
+if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null 2>&1; then refresh_run="sudo -n"; fi
+panel_hz=${DYNA_PANEL_HZ:-59.92}
+if [ "$panel_hz" != off ] && [ -x "$refresh_tool" ]; then
+    $refresh_run "$refresh_tool" set "$panel_hz" "$refresh_state" || true
+fi
+
 "$program" --no-launcher --fullscreen --widescreen off "$rom" "$@"
 result=$?
+
+if [ "$panel_hz" != off ] && [ -x "$refresh_tool" ]; then
+    $refresh_run "$refresh_tool" restore "$refresh_state" || true
+fi
 if command -v pm_finish >/dev/null 2>&1; then pm_finish; fi
 exit "$result"
