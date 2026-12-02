@@ -47,6 +47,12 @@ export GENESIS_USER_DIR="$profile"
 export LD_LIBRARY_PATH="$GAMEDIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export SDL_VIDEO_DRIVER="${SDL_VIDEO_DRIVER:-kmsdrm}"
 export SDL_AUDIO_DRIVER="${SDL_AUDIO_DRIVER:-alsa}"
+# sdl2-compat ignores the game's 1024-frame request: SDL3 opened ALSA with a
+# 512-frame buffer (10.7 ms) on the R36H and underran ~3 times a second. Ask
+# for 512-frame periods (1024-frame, 21 ms buffer) and trim the bridge target
+# from 50 to 30 ms, so total output latency drops (~61 -> ~51 ms).
+export SDL_AUDIO_DEVICE_SAMPLE_FRAMES="${SDL_AUDIO_DEVICE_SAMPLE_FRAMES:-512}"
+export GENESIS_AUDIO_TARGET_MS="${GENESIS_AUDIO_TARGET_MS:-30}"
 
 if command -v pm_platform_helper >/dev/null 2>&1; then pm_platform_helper "$program"; fi
 
