@@ -12,6 +12,9 @@ typedef struct DynaExtrasLevelProvider {
 /* assets_root is assets/guide. Optional PNG names are <capture_key>.png.
  * Provider owns its strings. Callbacks must not re-enter this module. */
 void dyna_extras_ui_set_level_provider(const DynaExtrasLevelProvider *);
+/* Optional fourth home entry (a game toggle). label() returns the current text,
+ * e.g. "SMOOTH MOVEMENT: OFF"; A calls activate(). NULL label removes it. */
+void dyna_extras_ui_set_toggle(const char *(*label)(void),void (*activate)(void));
 void dyna_extras_ui_init(unsigned game,const char *assets_root);
 void dyna_extras_ui_reset(void);
 void dyna_extras_ui_open(void);

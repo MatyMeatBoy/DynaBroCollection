@@ -115,7 +115,9 @@ static void draw_image(Canvas *c,int x,int y,int w,int h){
  }
 }
 static size_t level_count(void){return provider.count?provider.count(provider.userdata,game_id):0;}
-static unsigned selection_count(void){size_t n=state.screen==0?3:state.screen==2?DYNA_GUIDE_SECTIONS:level_count();return n>65535?65535:(unsigned)n;}
+static const char *(*toggle_label)(void);static void (*toggle_activate)(void);
+void dyna_extras_ui_set_toggle(const char *(*label)(void),void (*activate)(void)){toggle_label=label;toggle_activate=label?activate:NULL;}
+static unsigned selection_count(void){size_t n=state.screen==0?(toggle_label?4:3):state.screen==2?DYNA_GUIDE_SECTIONS:level_count();return n>65535?65535:(unsigned)n;}
 void dyna_extras_ui_set_level_provider(const DynaExtrasLevelProvider *p){if(p)provider=*p;else memset(&provider,0,sizeof provider);if(state.screen==1)state.selected=0;}
 void dyna_extras_ui_reset(void){opened=0;memset(&state,0,sizeof state);clear_image();}
 void dyna_extras_ui_init(unsigned game,const char *assets_root){dyna_extras_ui_reset();game_id=game==2?2:1;if(snprintf(root,sizeof root,"%s",assets_root?assets_root:"")>=(int)sizeof root)root[0]=0;}
@@ -144,6 +146,7 @@ void dyna_extras_ui_input(int semantic,int down,int repeat){
  if(semantic==5)state.selected=state.selected+5<n?state.selected+5:n-1;
  if(semantic!=6||repeat)return;
  if(state.screen==0&&state.selected==2){opened=0;dyna_achievement_ui_open();return;}
+ if(state.screen==0&&state.selected==3){if(toggle_activate)toggle_activate();return;}
  if(state.screen==0){state.screen=state.selected==0?1:2;state.selected=0;}
  else if(state.screen==2){state.section=state.selected;state.page=state.scroll=0;state.screen=3;}
  else if(state.screen==1&&provider.item&&provider.launch){DynaExtrasLevel item={0};if(provider.item(provider.userdata,game_id,state.selected,&item)&&item.available&&provider.launch(provider.userdata,game_id,state.selected))opened=0;}
@@ -189,7 +192,7 @@ void dyna_extras_ui_render(uint32_t *pixels,int w,int h,int pitch_bytes){
  }
  for(unsigned r=0;r<(unsigned)rows&&first+r<n;r++){
   unsigned i=first+r;const char *label=NULL;DynaExtrasLevel item={0};int available=1;
-  if(state.screen==0)label=i==0?"LEVEL SELECTION":i==1?"GAME GUIDE":"ACHIEVEMENTS";
+  if(state.screen==0)label=i==0?"LEVEL SELECTION":i==1?"GAME GUIDE":i==2?"ACHIEVEMENTS":toggle_label?toggle_label():NULL;
   else if(state.screen==2)label=dyna_guide_section_name(i);
   else if(provider.item&&provider.item(provider.userdata,game_id,i,&item)){label=item.title;available=item.available;}
   if(!label)label="UNAVAILABLE";

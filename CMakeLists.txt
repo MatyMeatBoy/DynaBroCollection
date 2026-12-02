@@ -525,6 +525,7 @@ add_test(NAME hub_layout_contract COMMAND DynaHubLayoutTest)
 
 
 target_sources(DynaBrothers1AOT PRIVATE games/db1_intro_fade.c)
+target_sources(DynaBrothers1AOT PRIVATE games/db1_smooth_move.c)
 target_sources(DynaDb1VideoTest PRIVATE games/db1_intro_fade.c)
 add_executable(DynaDb1IntroFadeTest tests/db1_intro_fade_test.c games/db1_intro_fade.c)
 target_include_directories(DynaDb1IntroFadeTest PRIVATE games)

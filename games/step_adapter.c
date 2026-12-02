@@ -25,6 +25,11 @@
 #include "achievement_ui.h"
 #include "achievement_smoke.h"
 #include "ra_session.h"
+#ifdef DYNA_HAS_JP
+#include "db1_smooth_move.h"
+static const char *smooth_move_label(void){return db1_smooth_move_enabled()?"SMOOTH MOVEMENT: ON":"SMOOTH MOVEMENT: OFF";}
+static void smooth_move_toggle(void){db1_smooth_move_set(!db1_smooth_move_enabled());db1_smooth_move_sync();}
+#endif
 #include DYNA_LANGUAGE_HEADER
 #ifndef DYNA_CHAIN_DEFAULT
 #define DYNA_CHAIN_DEFAULT 0
@@ -471,6 +476,11 @@ static void entry(void) {
     cached_lookup=!lookup||strcmp(lookup,"binary");
     dyna_step_cache_clear();
     char error[160];
+#ifdef DYNA_HAS_JP
+    /* The ROM identity checks below hash the whole image: hide the optional
+     * smooth-movement tables until they are done. */
+    db1_smooth_move_suspend();
+#endif
     /* RetroAchievements identifies the untranslated cartridge (whole-file MD5). */
     dyna_ra_session_rom(g_rom,DYNA_SIZE);
     if(!dyna_language_apply(g_rom,DYNA_SIZE,&DYNA_LANGUAGE_IMAGE,dyna_language_english(),error,sizeof error)) {
@@ -487,6 +497,9 @@ static void entry(void) {
 #endif
     dyna_progress_runtime_start(DYNA_ENTRY==0x738u?2:1,g_rom,DYNA_SIZE);
     dyna_language_started();
+#ifdef DYNA_HAS_JP
+    db1_smooth_move_sync();
+#endif
     fprintf(stderr,"[language] %s (translation remains partial)\n",dyna_language_english()?"English":"Japanese original");
     /* Both qualified dumps are Japan NTSC. DB2 reads $A10001 & $C0 at
      * $000A54 and rejects the shared runner's overseas default $80. */
@@ -622,6 +635,10 @@ static void settings(const char *path){
         snprintf(assets,sizeof assets,"%sassets/guide",base?base:"");SDL_free(base);
         dyna_extras_ui_init(DYNA_ENTRY==0x738u?2:1,assets);
     }
+#ifdef DYNA_HAS_JP
+    db1_smooth_move_load(path);
+    dyna_extras_ui_set_toggle(smooth_move_label,smooth_move_toggle);
+#endif
     dyna_controller_defaults();
     g_app_config.integer_scale=1;
     /* Use the common parser again after installing game defaults. Explicit
@@ -746,6 +763,9 @@ static uint32_t keyboard_menu_bits(void){
 }
 static int menu_tick(uint32_t mask,int open,uint64_t now,int *blocked) {
  static DynaMenuControls state;
+#ifdef DYNA_HAS_JP
+ db1_smooth_move_sync();
+#endif
  int action=dyna_menu_controls_tick(&state,mask|keyboard_menu_bits(),open,now);
  *blocked=dyna_menu_controls_blocks(&state,open);
 #if !RECOMP_LAUNCHER
