@@ -37,4 +37,8 @@ Consulta las guías de [entorno de compilación](https://portmaster.games/contri
 
 `tools/drm-refresh` permite que `launch.sh` cambie la pantalla al modo más cercano a 60 Hz mientras dura la partida y restaure el modo anterior al salir. En la R36H, el panel arranca a 77 Hz y también ofrece un modo de 59,94 Hz. Para desactivarlo, define `DYNA_PANEL_HZ=off`.
 
+`launch.sh` también fija el búfer de audio. La capa sdl2-compat sobre SDL3 no respeta el tamaño de bloque que pide el juego. En la R36H, con dArkOS4Clone, ALSA se abría con un búfer de 512 cuadros (10,7 ms) y fallaba unas tres veces por segundo, lo que se oía como chasquidos. `SDL_AUDIO_DEVICE_SAMPLE_FRAMES=512` deja periodos de 512 cuadros y un búfer de 1024 (21 ms). `GENESIS_AUDIO_TARGET_MS=20` baja la cola del motor al mínimo que admite. Así la latencia de salida pasa de unos 61 ms a unos 41 ms, sin fallos en DB1 ni en DB2. Las dos variables se pueden redefinir antes de lanzar. Para comprobar el búfer real, lee `/proc/asound/card0/pcm0p/sub0/hw_params` con el juego abierto.
+
+En DB1, Extras incluye SMOOTH MOVEMENT, apagado por defecto. En PC aparece además en el menú del juego, en Mods. Aplica en memoria las tablas de pasos de "Smooth Movement Fix v1.0" y guarda la elección en `dynabrothers-mods.ini`.
+
 La [guía de depuración](../../docs/r36s-debug.md) documenta los controles, la reproducción de problemas y la recopilación de logs.

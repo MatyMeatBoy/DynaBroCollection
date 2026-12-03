@@ -44,6 +44,9 @@ static const RecompRuntimeUiItem language_items[]={
      RECOMP_RUNTIME_UI_BOOL,0,1,1},
     {"controls.p1_profile","Controls","Player 1 layout","Automatic detects known M30 devices. Select an M30 preset for shared/generic IDs; Custom uses your SDL bindings.",RECOMP_RUNTIME_UI_CHOICE,0,4,1,controller_choices,5},
     {"controls.p2_profile","Controls","Player 2 layout","Saved per connected device; does not overwrite another controller's bindings.",RECOMP_RUNTIME_UI_CHOICE,0,4,1,controller_choices,5},
+#ifdef DYNA_HAS_JP
+    {"dyna.smooth_move","Mods","Smooth movement","Smooth Movement Fix v1.0: 1-3 px steps every frame instead of bursts and pauses. Off keeps the original movement.",RECOMP_RUNTIME_UI_BOOL,0,1,1},
+#endif
     {"dyna.save","Game","Save Game","Save the progress code shown by the original game.",RECOMP_RUNTIME_UI_ACTION,0,0,0},
     {"dyna.extras","Extras","Extras","Level Selection and Game Guide.",RECOMP_RUNTIME_UI_ACTION,0,0,0},
     {"dyna.achievements","Achievements","Achievement list","Local progress, badges and stage goals. Opens a paused list.",RECOMP_RUNTIME_UI_ACTION,0,0,0},
@@ -705,9 +708,15 @@ static uint16_t game_input_filter(unsigned player,uint16_t mask){
  return mask;
 }
 static int game_runtime_get(const char *key,int *value){
+#ifdef DYNA_HAS_JP
+ if(key&&!strcmp(key,"dyna.smooth_move")){*value=db1_smooth_move_enabled();return 1;}
+#endif
  return dyna_visor_runtime_get(key,value)||dyna_language_runtime_get(key,value);
 }
 static int game_runtime_set(const char *key,int value){
+#ifdef DYNA_HAS_JP
+ if(key&&!strcmp(key,"dyna.smooth_move")){db1_smooth_move_set(value!=0);db1_smooth_move_sync();return 1;}
+#endif
  return dyna_visor_runtime_set(key,value)||dyna_language_runtime_set(key,value);
 }
 static const struct RecompLauncherCModProvider *game_mods(const struct RecompLauncherCModProvider *base){
