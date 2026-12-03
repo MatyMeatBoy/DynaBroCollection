@@ -2407,7 +2407,7 @@ index b8e4e2b..a8a9f07 100644
      s_cadence = 0;
      const GameVideo *video=g_game_spec.video;
 diff --git a/runner/main.c b/runner/main.c
-index df30a08..d18a888 100644
+index df30a08..12b21a4 100644
 --- a/runner/main.c
 +++ b/runner/main.c
 @@ -1,3 +1,4 @@
@@ -3191,7 +3191,46 @@ index df30a08..d18a888 100644
      /* Scripted launcher tests must stay hidden after the handoff to gameplay. */
      int test_hidden = getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN");
      Uint32 win_flags = ((benchmark_frames || test_hidden) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN)
-@@ -3106,7 +3433,9 @@ int main(int argc, char *argv[])
+@@ -3082,6 +3409,38 @@ int main(int argc, char *argv[])
+         fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError());
+         return 1;
+     }
++    /* GENESIS_FULLSCREEN_HZ: play fullscreen on the display mode of the desktop
++     * size whose refresh is closest (within 2 Hz) to the requested rate. Some
++     * handheld panels list several rates (R36H: 77 Hz and 59.94 Hz) and boot at
++     * the one that judders against a 59.92 Hz game; SDL restores the original
++     * mode on exit. */
++    {
++        const char *hz_env = getenv("GENESIS_FULLSCREEN_HZ");
++        double want = hz_env ? strtod(hz_env, NULL) : 0.0;
++        int di = SDL_GetWindowDisplayIndex(window);
++        SDL_DisplayMode desk;
++        if (di < 0) di = 0;
++        if (want > 0.0 && !benchmark_frames && !test_hidden && g_app_config.fullscreen &&
++            SDL_GetDesktopDisplayMode(di, &desk) == 0) {
++            SDL_DisplayMode best; double best_d = 2.0; int found = 0;
++            int count = SDL_GetNumDisplayModes(di);
++            for (int i = 0; i < count; ++i) {
++                SDL_DisplayMode m;
++                if (SDL_GetDisplayMode(di, i, &m) != 0) continue;
++                if (m.w != desk.w || m.h != desk.h || m.refresh_rate <= 0) continue;
++                double d = m.refresh_rate > want ? m.refresh_rate - want : want - m.refresh_rate;
++                if (d < best_d) { best_d = d; best = m; found = 1; }
++            }
++            if (found && best.refresh_rate != desk.refresh_rate &&
++                SDL_SetWindowDisplayMode(window, &best) == 0 &&
++                SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN) == 0)
++                fprintf(stderr, "[VIDEO] fullscreen mode %dx%d %d Hz (requested %.2f, desktop %d Hz)\n",
++                        best.w, best.h, best.refresh_rate, want, desk.refresh_rate);
++            else
++                fprintf(stderr, "[VIDEO] no %.2f Hz mode switch (%d modes, desktop %d Hz)\n",
++                        want, count, desk.refresh_rate);
++        }
++    }
+     cancel_load_hold();
+     s_load_hold_focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+     fprintf(stderr, "[VIDEO] window %dx%d (%s)\n", win_w, win_h,
+@@ -3106,7 +3465,9 @@ int main(int argc, char *argv[])
       * two simply settle on whichever is slower. Fall back to no-vsync if the
       * driver can't provide it. */
      Uint32 renderer_flags = SDL_RENDERER_ACCELERATED;
@@ -3202,7 +3241,7 @@ index df30a08..d18a888 100644
          renderer_flags |= SDL_RENDERER_PRESENTVSYNC;
      SDL_Renderer *renderer = genesis_hd_create_renderer(window,renderer_flags,s_hd_scale);
      if (!renderer) {
-@@ -3118,7 +3447,7 @@ int main(int argc, char *argv[])
+@@ -3118,7 +3479,7 @@ int main(int argc, char *argv[])
      }
      /* Some SDL software drivers enable vsync independently of creation flags.
       * An explicitly uncapped qualification must disable that driver pacing. */
@@ -3211,7 +3250,7 @@ index df30a08..d18a888 100644
          (void)SDL_RenderSetVSync(renderer, 0);
      {
          SDL_RendererInfo ri;
-@@ -3128,9 +3457,21 @@ int main(int argc, char *argv[])
+@@ -3128,9 +3489,21 @@ int main(int argc, char *argv[])
                  benchmark_frames ? "GENESISRECOMP_BENCHMARK_RENDERER" : "[VIDEO] renderer",
                  ri.name ? ri.name : "(unknown)",
                  (ri.flags & SDL_RENDERER_PRESENTVSYNC) != 0);
@@ -3233,7 +3272,7 @@ index df30a08..d18a888 100644
      SDL_Texture *texture = SDL_CreateTexture(
          renderer,
          SDL_PIXELFORMAT_ARGB8888,
-@@ -3176,7 +3517,17 @@ int main(int argc, char *argv[])
+@@ -3176,7 +3549,17 @@ int main(int argc, char *argv[])
          s_runtime_ui.window = window; s_runtime_ui.renderer = renderer; s_runtime_ui.texture = texture;
          s_runtime_ui.view_mode = s_ws_user_on ? RECOMP_RUNTIME_UI_VIEW_FIXED_16_9 : RECOMP_RUNTIME_UI_VIEW_NATIVE;
          if (game_video_viewport_enabled(g_game_spec.video)) s_runtime_ui.view_mode = RECOMP_RUNTIME_UI_VIEW_ADAPTIVE;
@@ -3252,7 +3291,7 @@ index df30a08..d18a888 100644
          cfg.menu.callbacks.context = &s_runtime_ui; cfg.menu.callbacks.get_value = runtime_ui_get;
          cfg.menu.callbacks.set_value = runtime_ui_set; cfg.menu.callbacks.run_action = runtime_ui_action;
          cfg.menu.callbacks.save = runtime_ui_save;
-@@ -3190,7 +3541,7 @@ int main(int argc, char *argv[])
+@@ -3190,7 +3573,7 @@ int main(int argc, char *argv[])
              cfg.features &= ~RECOMP_RUNTIME_UI_STANDARD_VIEW_MODE;
          }
          {
@@ -3261,7 +3300,7 @@ index df30a08..d18a888 100644
              if (game_video_has_viewport(g_game_spec.video)) {
                  memcpy(items,s_video_mod_items,sizeof s_video_mod_items); count=2;
              }
-@@ -3201,6 +3552,14 @@ int main(int argc, char *argv[])
+@@ -3201,6 +3584,14 @@ int main(int argc, char *argv[])
              if (!g_game_spec.state_unavailable_reason || !g_game_spec.state_unavailable_reason()) {
                  memcpy(items+count,s_quickstate_items,sizeof s_quickstate_items);count+=3;
              }
@@ -3276,7 +3315,7 @@ index df30a08..d18a888 100644
              cfg.extra_items=items;cfg.extra_item_count=count;
          }
          s_runtime_ui.ui = recomp_runtime_ui_create_standard(&cfg);
-@@ -3317,13 +3676,17 @@ int main(int argc, char *argv[])
+@@ -3317,13 +3708,17 @@ int main(int argc, char *argv[])
      /* --target-fps wins over debug.ini, which wins over default 59.94. */
      double target_fps = (target_fps_cli > 0.0)     ? target_fps_cli :
                          (target_fps_from_ini > 0.0) ? target_fps_from_ini :
@@ -3295,7 +3334,7 @@ index df30a08..d18a888 100644
  
  #ifdef GENESIS_COSIM
      /* Differential co-simulation: bring up the lockstep TCP server + checkpoint
-@@ -3345,7 +3708,7 @@ int main(int argc, char *argv[])
+@@ -3345,7 +3740,7 @@ int main(int argc, char *argv[])
       * tables fix made the per-instruction cycle counts exact). */
      {
          const char *chosen = pacing_cli ? pacing_cli :
@@ -3304,7 +3343,7 @@ index df30a08..d18a888 100644
          if (chosen) {
              if (strcmp(chosen, "accurate") == 0)
                  g_pacing_mode = GLUE_PACING_CYCLE_ACCURATE;
-@@ -3534,18 +3897,44 @@ session_begin:;
+@@ -3534,18 +3929,44 @@ session_begin:;
      audio_set_playback_enabled(!turbo && !cmd_server_is_paused());
      uint32_t frame_num = 0;
      HostTiming host_timing = {0};
@@ -3350,7 +3389,7 @@ index df30a08..d18a888 100644
      const char *presentation_trace_path=getenv("GENESIS_PRESENT_TRACE");
      FILE *presentation_trace=presentation_trace_path && *presentation_trace_path?fopen(presentation_trace_path,"w"):NULL;
      if(presentation_trace)fputs("guest_tick,present,phase,interpolated,counter,hash\n",presentation_trace);
-@@ -3566,6 +3955,7 @@ session_begin:;
+@@ -3566,6 +3987,7 @@ session_begin:;
          Uint64 phase_start=SDL_GetPerformanceCounter();
          Uint64 frame_start=phase_start;
          uint32_t phase_us[9]={0};
@@ -3358,7 +3397,7 @@ index df30a08..d18a888 100644
  #define FRAME_PHASE(n) do { Uint64 now=SDL_GetPerformanceCounter(); phase_us[n]=(uint32_t)((now-phase_start)*1000000ull/host_perf_freq); phase_start=now; } while (0)
  
          runner_sram_complete(1); /* before guest progress or session/input changes */
-@@ -3613,6 +4003,10 @@ session_begin:;
+@@ -3613,6 +4035,10 @@ session_begin:;
                  genesis_hd_gpu_destroy(hd_gpu);hd_gpu=NULL;hd_checked=0;
                  SDL_DestroyTexture(s_load_hold_texture);s_load_hold_texture=NULL;
              }
@@ -3369,7 +3408,7 @@ index df30a08..d18a888 100644
              load_hold_event(&ev, window);
  #if RECOMP_LAUNCHER
              if (recomp_runtime_ui_is_open(s_runtime_ui.ui))
-@@ -3621,6 +4015,24 @@ session_begin:;
+@@ -3621,6 +4047,24 @@ session_begin:;
                  cancel_load_hold();
                  recomp_runtime_ui_open(s_runtime_ui.ui); continue;
              }
@@ -3394,7 +3433,7 @@ index df30a08..d18a888 100644
              if (recomp_runtime_ui_is_open(s_runtime_ui.ui) && (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP)) {
                  int k = runtime_ui_key(ev.key.keysym.sym); if (k >= 0) recomp_runtime_ui_handle_input(s_runtime_ui.ui, k, ev.type == SDL_KEYDOWN, ev.key.repeat);
                  continue;
-@@ -3708,6 +4120,18 @@ session_begin:;
+@@ -3708,6 +4152,18 @@ session_begin:;
          }
  
          if (!running) break; /* Close must not execute another game/render tick. */
@@ -3413,7 +3452,7 @@ index df30a08..d18a888 100644
          {
              uint32_t pad = gamepad_overlay_mask();
              uint32_t menu = GP_OVERLAY_BACK | GP_OVERLAY_RB;
-@@ -3735,7 +4159,72 @@ session_begin:;
+@@ -3735,7 +4191,72 @@ session_begin:;
          }
  
  #if RECOMP_LAUNCHER
@@ -3487,7 +3526,7 @@ index df30a08..d18a888 100644
  #endif
  
          /* LB saves immediately. RB starts a continuous hold to load slot 1;
-@@ -3846,6 +4335,7 @@ session_begin:;
+@@ -3846,6 +4367,7 @@ session_begin:;
           * use += to accumulate into the provided buffer, not overwrite.
           * Without this, each frame adds to the previous frame's leftovers,
           * railing to maximum amplitude within a few frames (the "drone"). */
@@ -3495,7 +3534,7 @@ index df30a08..d18a888 100644
          memset(s_fm_accum,  0, s_fm_count  * 2 * sizeof(cc_s16l));
          memset(s_psg_accum, 0, s_psg_count *     sizeof(cc_s16l));
          s_fm_count  = 0;
-@@ -3868,6 +4358,17 @@ session_begin:;
+@@ -3868,6 +4390,17 @@ session_begin:;
            else
  #endif
            collect_sim_input(&sim_in);
@@ -3513,7 +3552,7 @@ index df30a08..d18a888 100644
            GenesisSimAudio sim_audio = {
                (int16_t *)s_fm_accum,  FM_ACCUM_FRAMES,  &s_fm_count,
                (int16_t *)s_psg_accum, PSG_ACCUM_FRAMES, &s_psg_count };
-@@ -3882,6 +4383,9 @@ session_begin:;
+@@ -3882,6 +4415,9 @@ session_begin:;
  #if GENESIS_HAS_RECOMP_NET
            Uint64 tick_t0 = SDL_GetPerformanceCounter();
  #endif
@@ -3523,7 +3562,7 @@ index df30a08..d18a888 100644
            int completed = genesis_sim_step(&sim_in, &sim_audio, &sim_hooks);
  #if GENESIS_HAS_RECOMP_NET
            if (genesis_netplay_rollback_active())
-@@ -3893,11 +4397,27 @@ session_begin:;
+@@ -3893,11 +4429,27 @@ session_begin:;
             * every tick; the run must end on the undigested run's machine. */
            if (completed && s_digest_every) { GenesisRbDigest dd; genesis_rb_digest(&dd); }
            FRAME_PHASE(1);
@@ -3551,7 +3590,7 @@ index df30a08..d18a888 100644
            if (!completed) {                        /* reverse-debug quit */
                fprintf(stderr,genesis_replay_finished()?"[session] diagnostic replay completed\n":
                    "[session] tick stopped by the post-drain hook (reverse-debug quit)\n");
-@@ -4022,6 +4542,8 @@ session_begin:;
+@@ -4022,6 +4574,8 @@ session_begin:;
              for (int ef = 0; ef < cmd_cr.run_extra_frames; ef++) {
                  frame_num++;
                  s_current_frame_for_input = frame_num;
@@ -3560,7 +3599,7 @@ index df30a08..d18a888 100644
                  memset(s_fm_accum,  0, sizeof(s_fm_accum));
                  memset(s_psg_accum, 0, sizeof(s_psg_accum));
                  s_fm_count = 0; s_psg_count = 0;
-@@ -4047,8 +4569,12 @@ session_begin:;
+@@ -4047,8 +4601,12 @@ session_begin:;
           * WAV capture lives inside audio_flush â€” keep flushing while a WAV
           * is being recorded so --wav works with --turbo for headless
           * paired captures. */
@@ -3574,7 +3613,7 @@ index df30a08..d18a888 100644
              audio_flush(frame_num, !turbo,
                          (const int16_t *)s_fm_accum, s_fm_count,
                          (const int16_t *)s_psg_accum, s_psg_count); }
-@@ -4099,6 +4625,8 @@ session_begin:;
+@@ -4099,6 +4657,8 @@ session_begin:;
                  if(presentation_trace)fclose(presentation_trace);
      if(g_app_config.presentation_rate)fprintf(stderr,"[presentation] guest_ticks=%u presents=%llu interpolated=%llu counter_frequency=%llu\n",
          frame_num,(unsigned long long)presentation_count,(unsigned long long)interpolation_count,(unsigned long long)perf_frequency);
@@ -3583,7 +3622,7 @@ index df30a08..d18a888 100644
      free(interpolation_image);
      host_timing_dump(&host_timing, stderr);
                  fprintf(stderr, "[input_script] exiting per script directive (code=%d)\n",
-@@ -4167,6 +4695,7 @@ session_begin:;
+@@ -4167,6 +4727,7 @@ session_begin:;
           * is enabled, transform a COPY into s_present_buf and upload that â€”
           * s_framebuf (the verified/hashed raw VDP output) is never modified. */
          if (!benchmark_frames) {
@@ -3591,7 +3630,7 @@ index df30a08..d18a888 100644
          const uint32_t *present_src = s_framebuf;
  #if RECOMP_LAUNCHER
          if (!g_game_spec.video && s_runtime_ui.view_mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE
-@@ -4180,15 +4709,26 @@ session_begin:;
+@@ -4180,15 +4741,26 @@ session_begin:;
          }
  #endif
          int ui_open = 0;
@@ -3619,7 +3658,7 @@ index df30a08..d18a888 100644
              s_color_lut_on ? present_color_row : NULL, &s_color_lut);
          if (prepared) present_src = (const uint32_t *)view.pixels;
          else
-@@ -4199,12 +4739,22 @@ session_begin:;
+@@ -4199,12 +4771,22 @@ session_begin:;
                      s_screen_width, s_screen_height, MAX_SCREEN_WIDTH);
                  present_src = s_present_buf;
              }
@@ -3645,7 +3684,7 @@ index df30a08..d18a888 100644
  #if RECOMP_LAUNCHER
          int ui_width=s_screen_width;
          if (ui_open && s_screen_width==256) {
-@@ -4221,7 +4771,17 @@ session_begin:;
+@@ -4221,7 +4803,17 @@ session_begin:;
                  ui_width, s_screen_height, MAX_SCREEN_WIDTH * 4);
  #endif
          update_render_logical_size(renderer);
@@ -3663,7 +3702,7 @@ index df30a08..d18a888 100644
  
          /* Nearest-filtered presentation uploads only the active area the VDP
           * reported. Linear filtering keeps the full upload so edge sampling
-@@ -4288,7 +4848,23 @@ session_begin:;
+@@ -4288,7 +4880,23 @@ session_begin:;
              }
              peer_view_was_active = peer_view_is_active;
          }
@@ -3688,7 +3727,7 @@ index df30a08..d18a888 100644
  #if GENESIS_HAS_RECOMP_NET
          /* Process the peer INPUT and emit our CONFIRM before the blocking
           * present, so confirmation delivery overlaps vsync as well. */
-@@ -4312,7 +4888,12 @@ session_begin:;
+@@ -4312,7 +4920,12 @@ session_begin:;
              SDL_DisplayMode dm;int display=SDL_GetWindowDisplayIndex(window);
              display_rate=display>=0 && SDL_GetCurrentDisplayMode(display,&dm)==0 && dm.refresh_rate>0?dm.refresh_rate:target_fps;
          }
@@ -3702,7 +3741,7 @@ index df30a08..d18a888 100644
          if(want_vsync!=presentation_vsync) {
              if(SDL_RenderSetVSync(renderer,want_vsync)==0)presentation_vsync=want_vsync;
          }
-@@ -4364,12 +4945,44 @@ session_begin:;
+@@ -4364,12 +4977,44 @@ session_begin:;
          } else {
              presentation_clock_reset(&presentation_clock);
              Uint64 now=SDL_GetPerformanceCounter();
@@ -3749,7 +3788,7 @@ index df30a08..d18a888 100644
  #if GENESIS_HAS_RECOMP_NET
          if (!genesis_netplay_active())
  #endif
-@@ -4379,6 +4992,15 @@ session_begin:;
+@@ -4379,6 +5024,15 @@ session_begin:;
              genesis_local_states_note_frame(present_src, s_frame_stride,
                                              s_screen_width, s_screen_height);
          }
@@ -3765,7 +3804,7 @@ index df30a08..d18a888 100644
          FRAME_PHASE(6);
  #if GEN_ENABLE_TRACE
          if (s_debug_enabled) cmd_server_record_timing(frame_num-1,phase_us);
-@@ -4396,11 +5018,16 @@ session_begin:;
+@@ -4396,11 +5050,16 @@ session_begin:;
              audio_get_host_timing(&audio_timing);
              host_timing_record(&host_timing, frame_num - 1,
                                (uint32_t)((phase_start - frame_start) * 1000000ull / host_perf_freq),
@@ -3783,7 +3822,7 @@ index df30a08..d18a888 100644
      if (window_close_requested) {
          SDL_HideWindow(window);
          audio_close(); /* stop playback before persistence/optional diagnostics */
-@@ -4408,6 +5035,8 @@ session_begin:;
+@@ -4408,6 +5067,8 @@ session_begin:;
      if(presentation_trace)fclose(presentation_trace);
      if(g_app_config.presentation_rate)fprintf(stderr,"[presentation] guest_ticks=%u presents=%llu interpolated=%llu counter_frequency=%llu\n",
          frame_num,(unsigned long long)presentation_count,(unsigned long long)interpolation_count,(unsigned long long)perf_frequency);
@@ -3792,7 +3831,7 @@ index df30a08..d18a888 100644
      free(interpolation_image);
      runner_sram_complete(1); /* settle last-frame ACK before final state/report */
      host_timing_dump(&host_timing, stderr);
-@@ -4478,15 +5107,13 @@ session_begin:;
+@@ -4478,15 +5139,13 @@ session_begin:;
  
      if (max_frames)
          fprintf(stderr, "[DONE] %u frames completed\n", frame_num);
@@ -3811,7 +3850,7 @@ index df30a08..d18a888 100644
          double cycles_per_frame =
              frame_num ? (double)cpu_cycles / (double)frame_num : 0.0;
          /* Hash after the timer stops: correctness metadata must not reduce
-@@ -4628,5 +5255,10 @@ session_begin:;
+@@ -4628,5 +5287,10 @@ session_begin:;
      SDL_Quit();
      free(rom_buf);
      if(replay_path && (genesis_replay_failed() || !genesis_replay_finished()))return 2;

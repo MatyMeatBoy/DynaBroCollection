@@ -1,0 +1,29 @@
+{
+  "version": 4,
+  "name": "dynabrocollection.zip",
+  "items": [
+    "Dyna Brothers.sh",
+    "Dyna Brothers 2 Special.sh",
+    "dynabrocollection/"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "DynaBroCollection",
+    "porter": [
+      "MatyMeatBoy"
+    ],
+    "desc": "Native recompilation of the Mega Drive strategy games Dyna Brothers and Dyna Brothers 2 Special, with a partial English translation, widescreen, achievements and save after every win.",
+    "inst": "Copy your own Japanese cartridge dumps (.md, .bin, .gen, .smd or a .zip holding them) to ports/dynabrocollection/roms/. Supported: Dyna Brothers (Japan) CRC32 360C1B20 and Dyna Brothers 2 Special (Japan) CRC32 BA3554BC, plus the partial English patches listed in README.md. The first launch checks, converts and renames the dump.",
+    "genres": [
+      "strategy"
+    ],
+    "runtime": [],
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ],
+    "rtr": false,
+    "exp": false,
+    "image": {}
+  }
+}
