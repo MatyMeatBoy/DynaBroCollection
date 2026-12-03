@@ -37,6 +37,11 @@ GAMES = {
         },
     },
 }
+# Known dumps the port cannot run, with the reason shown to the player.
+UNSUPPORTED = {
+    0x47E0A64E: "Dyna Brothers 2 (Japan), the 1993 cartridge. Only the Special "
+                "edition (Sega Channel / Virtual Console) is supported.",
+}
 EXTENSIONS = (".md", ".bin", ".gen", ".smd")
 TARGET = {g: "db%d.%s" % (g, "md") for g in (1, 2)}
 
@@ -124,7 +129,13 @@ def main():
                     os.remove(path)
                     print("Removed the original %s to save space." % os.path.basename(path))
                 return 0
-        seen.append("%s: %d bytes, CRC32 %08X" % (label, len(data), zlib.crc32(data) & 0xFFFFFFFF))
+        note = ""
+        for _, image in candidates_from(data, label):
+            known = UNSUPPORTED.get(zlib.crc32(image) & 0xFFFFFFFF)
+            if known:
+                note = " - not supported: " + known
+                break
+        seen.append("%s: %d bytes, CRC32 %08X%s" % (label, len(data), zlib.crc32(data) & 0xFFFFFFFF, note))
     print("No supported %s dump found in ports/dynabrocollection/roms/." % spec["name"])
     if seen:
         print("Files found (none matches a supported version):")
