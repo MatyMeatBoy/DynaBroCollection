@@ -724,6 +724,22 @@ static int extend_results_pattern(uint32_t *pixels,int stride,int w,int h,int to
  }
  return 1;
 }
+/* Taller canvases (640x480 is 320x240): scenes with nothing authored above or
+ * below the native 224 rows would show plane wraparound there. Those bands
+ * stay backdrop and the native top/bottom rows fade into it, like the sides. */
+static void fade_menu_rows(uint32_t *pixels,int stride,int w,int h,int top){
+ if(top<=0||top+224>h)return;
+ for(int y=0;y<h;y++){
+  if(y>=top&&y<top+224)continue;
+  uint32_t *row=pixels+(size_t)y*stride;
+  for(int x=0;x<w;x++)row[x]=background;
+ }
+ for(int i=0;i<16;i++){
+  unsigned wgt=(unsigned)(i*i*(45-2*i));
+  uint32_t *a=pixels+(size_t)(top+i)*stride,*b=pixels+(size_t)(top+223-i)*stride;
+  for(int x=0;x<w;x++){a[x]=db2_wide_menu_blend(a[x],background,wgt);b[x]=db2_wide_menu_blend(b[x],background,wgt);}
+ }
+}
 static void fade_menu_edges(uint32_t *pixels,int stride,int w,int h){
  int left=(w-320)/2;
  for(int y=0;y<h;y++){
@@ -837,8 +853,11 @@ static void vertical_finish(const GVDP *v,uint32_t *pixels,int stride,int w,int 
   * sixteen native pixels; the continued art is kept only above and below. */
  /* Map scenes with nothing authored outside 4:3 (attract demo, cutscenes):
   * the same treatment, so stray off-screen sprites never float on black. */
+ /* Nothing is authored above or below the native rows in these scenes: the
+  * extra rows would repeat the planes, so they fade into the backdrop. */
+ fade_menu_rows(pixels,stride,w,h,top);
  if(margin_art(w)>=30)return;
- fade_menu_edges(pixels,stride,w,h);
+ if(w>320)fade_menu_edges(pixels,stride,w,h);
 }
 
 static void frame_complete(const GVDP *v,uint32_t *pixels,int stride,int w,int h,int top,int nh){
@@ -852,6 +871,10 @@ static void frame_complete(const GVDP *v,uint32_t *pixels,int stride,int w,int h
   fprintf(stderr,"[db2-frame] g286=%02X n=%u ok=%d reasons=%02X ready=%d scene=%d ramscroll=%d,%d vdp_hs=%d,%d vs=%d,%d ring=%u,%u cell=%u,%u offset=%d,%d\n",g_ram[0x286],trace_ok_frames+trace_fallback_frames,!rejected&&ready,frame_reasons,ready,world_scene,(int)(int16_t)word(g_ram+0x2bf8),(int)(int16_t)word(g_ram+0x2bfa),(int)(word(snapshot.vram+hb)&1023),(int)(word(snapshot.vram+hb+2)&1023),snapshot.vsram[0]&1023,snapshot.vsram[1]&1023,camera.ring_x,camera.ring_y,camera.cell_x,camera.cell_y,off_x,off_y);
  }
  if(!rejected&&ready){
+  /* Story and attract scenes on a map can sit at its edge, where the taller
+   * canvas would show the planes wrapping; they fade top and bottom like the
+   * native scenes. Battles keep the full view. */
+  if(world_scene==WORLD_DEMO)fade_menu_rows(pixels,stride,w,h,top);
   for(int y=0;y<h;y++)memcpy(held[y],pixels+(size_t)y*stride,(size_t)w*sizeof *pixels);
   held_w=w;held_h=h;held_valid=1;held_misses=0;
   if(plane_w&&plane_h){kx=model_x+off_x-disp_x;ky=model_y+off_y-disp_y;have_k=1;}
