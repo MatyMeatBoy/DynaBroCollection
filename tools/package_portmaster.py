@@ -46,6 +46,7 @@ def main():
         (port / name).write_bytes(lf(PM / name))
     shot = a.screenshot or a.stage / "screenshot.png"
     shutil.copy2(shot, port / "screenshot.png")
+    shutil.copy2(PM / "cover.png", port / "cover.png")
 
     for name in PROGRAMS:
         shutil.copy2(a.stage / name, game / name)
@@ -78,8 +79,8 @@ def main():
             rel = path.relative_to(port).as_posix()
             if path.is_dir():
                 continue
-            # Installed layout: metadata and the screenshot live inside the game folder.
-            if rel in ("README.md", "port.json", "gameinfo.xml", "screenshot.png"):
+            # Installed layout: metadata and the images live inside the game folder.
+            if rel in ("README.md", "port.json", "gameinfo.xml", "screenshot.png", "cover.png"):
                 rel = f"{NAME}/{rel}"
             info = zipfile.ZipInfo.from_file(path, rel)
             info.create_system = 3
